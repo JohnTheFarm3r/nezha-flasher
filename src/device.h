@@ -1,0 +1,50 @@
+#pragma once
+#include <mutex>
+#include <string>
+#include <vector>
+
+#include "platform_tools.h"
+
+enum class Mode { None, Android, Recovery, Sideload, Bootloader, FastbootD, Unauthorized };
+
+const char* ModeName(Mode m);
+
+struct DeviceInfo {
+    Mode mode = Mode::None;
+    std::string serial;
+    int count = 0;              // phones of this model found over USB
+    std::vector<std::string> serials;  // all phones of this model, for the picker
+    bool otherModel = false;    // a different phone is connected
+    std::string slot;           // "a" or "b"
+    std::string romVersion;     // ro.lineage.version
+    std::string romBuild;       // date part, YYYYMMDD
+    std::string kernel;         // uname -r
+    std::string securityPatch;
+    std::string region;         // ro.boot.hwc
+    std::string unlocked;       // "yes" or "no" (bootloader), "" if unknown
+    std::string anti;           // bootloader only
+    bool suPresent = false;     // an su binary exists (root not yet granted)
+    bool gapps = false;         // Google Play services is installed (Android only)
+    int battery = -1;
+};
+
+// Polls adb and fastboot. Network ADB connections are ignored: flashing needs USB.
+class DeviceMonitor {
+public:
+    void SetTools(const PlatformTools& t);
+    void Refresh();             // blocking, call from a worker thread
+    DeviceInfo Get();
+    void Invalidate();          // forget cached details after a mode change
+    void Select(const std::string& serial);  // phone shown and used by jobs
+    void Lock(bool locked);     // while locked, never switch to another phone
+private:
+    std::mutex mu_;
+    std::string selected_;
+    bool locked_ = false;
+    PlatformTools tools_;
+    DeviceInfo info_;
+    std::string detailsFor_;    // serial + mode the details belong to
+};
+
+std::string AdbShell(const PlatformTools& t, const std::string& serial, const std::string& cmd, int* exitCode = nullptr);
+std::string FastbootGetvar(const PlatformTools& t, const std::string& serial, const std::string& var);

@@ -1,0 +1,810 @@
+#include "flows.h"
+
+#include <windows.h>
+
+#include <chrono>
+#include <ctime>
+#include <fstream>
+#include <map>
+#include <set>
+#include <sstream>
+#include <thread>
+
+#include "archive.h"
+#include "http.h"
+#include "partitions.h"
+#include "proc.h"
+#include "sha256.h"
+#include "util.h"
+
+std::atomic<bool> g_jobActive{false};
+
+namespace {
+
+// Marks a job as running and keeps the phone selection fixed until it ends.
+struct ActiveGuard {
+    DeviceMonitor* m;
+    explicit ActiveGuard(DeviceMonitor* mon) : m(mon) {
+        g_jobActive = true;
+        m->Lock(true);
+    }
+    ~ActiveGuard() {
+        m->Lock(false);
+        g_jobActive = false;
+    }
+};
+
+// Recorded before the first write, so an interrupted flash is never mistaken for a finished one.
+void MarkUnfinished(JobPtr& job, const DeviceInfo& d, const std::string& what) {
+    SavePendingFlash({d.serial, what, TodayIso()});
+    job->SetCancellable(false);
+}
+
+DeviceInfo Current(Context& ctx) {
+    ctx.monitor->Invalidate();
+    ctx.monitor->Refresh();
+    return ctx.monitor->Get();
+}
+
+// Waits until the phone is in one of the given modes.
+bool WaitMode(JobPtr& job, Context& ctx, std::set<Mode> modes, int seconds, DeviceInfo& out) {
+    for (int i = 0; i < seconds; i++) {
+        if (job->cancel && job->Snapshot().cancellable) return false;
+        out = Current(ctx);
+        if (modes.count(out.mode)) return true;
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
+    return false;
+}
+
+int Fastboot(JobPtr& job, Context& ctx, const std::string& serial, std::vector<std::string> args,
+             const std::function<void(const std::string&)>& onLine = nullptr) {
+    std::vector<std::string> full = {"-s", serial};
+    full.insert(full.end(), args.begin(), args.end());
+    std::string shown = "fastboot";
+    for (auto& a : args) shown += " " + a;
+    job->Log(shown);
+    auto r = RunProcess(ctx.tools.fastboot, full, [&](const std::string& line) {
+        job->Log("  " + line);
+        if (onLine) onLine(line);
+    });
+    return r.exitCode;
+}
+
+int Adb(JobPtr& job, Context& ctx, const std::string& serial, std::vector<std::string> args) {
+    std::vector<std::string> full = {"-s", serial};
+    full.insert(full.end(), args.begin(), args.end());
+    std::string shown = "adb";
+    for (auto& a : args) shown += " " + a;
+    job->Log(shown);
+    auto r = RunProcess(ctx.tools.adb, full, [&](const std::string& line) { job->Log("  " + line); });
+    return r.exitCode;
+}
+
+// The selected phone must be connected. Only phones reporting the Xiaomi 17 Ultra codename are listed.
+bool RequirePhone(JobPtr& job, Context& ctx, DeviceInfo& d) {
+    d = Current(ctx);
+    if (d.mode == Mode::None) return job->Fail("Phone not found. Connect it with a USB cable.");
+    if (d.mode == Mode::Unauthorized) return job->Fail("Allow USB debugging on the phone, then start again.");
+    return true;
+}
+
+// Runs one fastboot flash, retrying once if the same phone comes back in the same mode.
+bool FlashOne(JobPtr& job, Context& ctx, DeviceInfo& d, const std::string& target, const std::wstring& file) {
+    Mode mode = d.mode;
+    for (int attempt = 0; attempt < 2; attempt++) {
+        if (Fastboot(job, ctx, d.serial, {"flash", target, Narrow(file)}) == 0) return true;
+        if (attempt == 0) {
+            job->Log("Retrying " + target);
+            if (!WaitMode(job, ctx, {mode}, 30, d)) return false;
+        }
+    }
+    return false;
+}
+
+bool RebootToBootloader(JobPtr& job, Context& ctx, DeviceInfo& d) {
+    if (d.mode == Mode::Bootloader) return true;
+    if (d.mode == Mode::FastbootD) Fastboot(job, ctx, d.serial, {"reboot", "bootloader"});
+    else Adb(job, ctx, d.serial, {"reboot", "bootloader"});
+    if (!WaitMode(job, ctx, {Mode::Bootloader}, 120, d)) return job->Fail("The phone did not reach the bootloader.");
+    return true;
+}
+
+// Checks done in bootloader fastboot before anything is written.
+bool BootloaderChecks(JobPtr& job, Context& ctx, DeviceInfo& d) {
+    if (FastbootGetvar(ctx.tools, d.serial, "product") != kProduct)
+        return job->Fail("This phone is not a Xiaomi 17 Ultra. Nothing was flashed.");
+    if (FastbootGetvar(ctx.tools, d.serial, "is-userspace") != "no")
+        return job->Fail("The phone is not in bootloader fastboot. Nothing was flashed.");
+    if (FastbootGetvar(ctx.tools, d.serial, "unlocked") != "yes")
+        return job->Fail("The bootloader is locked. This tool never unlocks or locks it. Nothing was flashed.");
+    d.slot = FastbootGetvar(ctx.tools, d.serial, "current-slot");
+    if (d.slot != "a" && d.slot != "b") return job->Fail("Could not read the active slot. Nothing was flashed.");
+    return true;
+}
+
+bool DownloadParts(JobPtr& job, Context& ctx, const Release& rel, int step, std::vector<std::wstring>& files) {
+    std::wstring dir = DownloadDir(ctx.settings) + L"\\" + Widen(rel.tag);
+    EnsureDir(dir);
+    uint64_t total = 0, before = 0;
+    for (auto& p : rel.manifest.parts) total += p.size;
+    job->Begin(step);
+    for (size_t i = 0; i < rel.manifest.parts.size(); i++) {
+        auto& part = rel.manifest.parts[i];
+        std::wstring path = dir + L"\\" + Widen(part.name);
+        files.push_back(path);
+        std::string label = "Part " + std::to_string(i + 1) + " of " + std::to_string(rel.manifest.parts.size());
+        if (FileSize(path) == part.size) {
+            before += part.size;
+            continue;
+        }
+        const Asset* asset = nullptr;
+        for (auto& a : rel.assets)
+            if (a.name == part.name) asset = &a;
+        if (!asset) return job->Fail("The release is missing " + part.name);
+        std::string err;
+        auto t0 = std::chrono::steady_clock::now();
+        bool ok = HttpDownload(asset->apiUrl, path,
+                               [&](uint64_t done, uint64_t) {
+                                   double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+                                   uint64_t all = before + done;
+                                   std::string eta;
+                                   if (secs > 3 && done > 0)
+                                       eta = ", " + FormatDuration((total - all) / (done / secs)) + " left";
+                                   job->Progress(step, total ? (float)all / total : -1.0f,
+                                                 label + ", " + FormatBytes(all) + " of " + FormatBytes(total) + eta);
+                               },
+                               job->cancel, err);
+        if (!ok) return job->Fail(err);
+        before += part.size;
+    }
+    job->Done(step, FormatBytes(total));
+    return true;
+}
+
+bool VerifyFiles(JobPtr& job, const std::vector<std::wstring>& files, const std::vector<ManifestFile>& expect, int step) {
+    job->Begin(step);
+    uint64_t total = 0, before = 0;
+    for (auto& e : expect) total += e.size;
+    for (size_t i = 0; i < files.size(); i++) {
+        if (FileSize(files[i]) != expect[i].size) {
+            DeleteFileW(files[i].c_str());
+            return job->Fail(expect[i].name + " has the wrong size and was deleted. Start again to download it.");
+        }
+        std::string h = Sha256File(files[i], [&](uint64_t d) {
+            job->Progress(step, (float)(before + d) / total, expect[i].name);
+        }, &job->cancel);
+        if (job->cancel) return job->Fail("Cancelled");
+        if (h != expect[i].sha256) {
+            DeleteFileW(files[i].c_str());
+            return job->Fail(expect[i].name + " is damaged and was deleted. Start again to download it.");
+        }
+        before += expect[i].size;
+    }
+    job->Done(step, "SHA-256 matches");
+    return true;
+}
+
+bool GetGapps(JobPtr& job, Context& ctx, GappsChoice choice, const std::wstring& file, int step, std::wstring& out) {
+    job->Begin(step);
+    if (choice == GappsChoice::File) {
+        if (!FileExists(file)) return job->Fail("The selected GApps file was not found.");
+        out = file;
+        job->Done(step, Narrow(file.substr(file.find_last_of(L"\\/") + 1)));
+        return true;
+    }
+    GappsPackage g;
+    std::string err;
+    if (!FetchLatestGapps(g, err)) return job->Fail(err);
+    std::wstring dir = DownloadDir(ctx.settings) + L"\\gapps";
+    EnsureDir(dir);
+    out = dir + L"\\" + Widen(g.name);
+    if (FileSize(out) != g.size || Sha256File(out) != g.sha256) {
+        if (!HttpDownload(g.url, out,
+                          [&](uint64_t d, uint64_t t) { job->Progress(step, t ? (float)d / t : -1.0f, g.name); },
+                          job->cancel, err))
+            return job->Fail(err);
+        if (Sha256File(out) != g.sha256) {
+            DeleteFileW(out.c_str());
+            return job->Fail("GApps download is damaged and was deleted.");
+        }
+    }
+    job->Done(step, g.name);
+    return true;
+}
+
+// Full reboot to recovery, ADB sideload, then start Android.
+bool SideloadGapps(JobPtr& job, Context& ctx, DeviceInfo& d, const std::wstring& gapps, int rebootStep, int sideStep) {
+    job->Begin(rebootStep);
+    if (d.mode == Mode::Bootloader || d.mode == Mode::FastbootD) Fastboot(job, ctx, d.serial, {"reboot", "recovery"});
+    else Adb(job, ctx, d.serial, {"reboot", "recovery"});
+    if (!WaitMode(job, ctx, {Mode::Recovery}, 180, d))
+        return job->Fail("Recovery did not answer over USB. Install GApps from recovery manually.");
+    job->Done(rebootStep);
+
+    job->Begin(sideStep);
+    Adb(job, ctx, d.serial, {"reboot", "sideload"});
+    if (!WaitMode(job, ctx, {Mode::Sideload}, 120, d))
+        return job->Fail("Recovery did not enter ADB sideload.");
+    job->Hint("If the phone asks to install anyway, tap Yes on the phone.");
+    std::string name = Narrow(gapps.substr(gapps.find_last_of(L"\\/") + 1));
+    job->Log("adb sideload " + name);
+    auto r = RunProcess(ctx.tools.adb, {"-s", d.serial, "sideload", Narrow(gapps)},
+                        [&](const std::string& line) { job->Log("  " + line); });
+    if (r.exitCode != 0) return job->Fail("GApps installation failed. The phone stays in recovery.");
+    job->Done(sideStep, name);
+    WaitMode(job, ctx, {Mode::Recovery, Mode::Sideload}, 60, d);
+    Adb(job, ctx, d.serial, {"reboot"});
+    return true;
+}
+
+std::string LowerTrim(const std::string& s) { return ToLower(Trim(s)); }
+
+}  // namespace
+
+bool CheckFastbootInfo(const std::string& text, std::string& error, int& flashCount) {
+    flashCount = 0;
+    std::set<std::string> allowed(kBootStage.begin(), kBootStage.end());
+    allowed.insert(kLogical.begin(), kLogical.end());
+    for (auto& raw : SplitLines(text)) {
+        std::string line = Trim(raw);
+        if (line.empty() || line[0] == '#') continue;
+        std::istringstream ss(line);
+        std::vector<std::string> w;
+        for (std::string t; ss >> t;) w.push_back(t);
+        bool ok = false;
+        if (w.size() == 2 && w[0] == "version") ok = true;
+        else if (w.size() == 1 && w[0] == "update-super") ok = true;
+        else if (w.size() == 2 && w[0] == "reboot" && w[1] == "fastboot") ok = true;
+        else if (w.size() == 3 && w[0] == "if-wipe" && w[1] == "erase" && (w[2] == "userdata" || w[2] == "metadata")) ok = true;
+        else if (w.size() >= 2 && w[0] == "flash") {
+            std::string part = w.back();
+            bool flagsOk = true;
+            for (size_t i = 1; i + 1 < w.size(); i++)
+                if (w[i] != "--apply-vbmeta") flagsOk = false;
+            ok = flagsOk && allowed.count(part);
+            if (ok) flashCount++;
+        }
+        if (!ok) {
+            error = "The package asks for a step this tool does not allow: " + line;
+            return false;
+        }
+    }
+    if (flashCount == 0) {
+        error = "The package flashes nothing";
+        return false;
+    }
+    return true;
+}
+
+std::vector<std::string> LocalImages(const std::wstring& folder) {
+    std::vector<std::string> out;
+    for (auto* list : {&kBootStage, &kLogical})
+        for (auto& p : *list)
+            if (FileExists(folder + L"\\" + Widen(p) + L".img")) out.push_back(p);
+    return out;
+}
+
+// Downloads or opens the ROM package and checks it. Sets zip and the number of flash commands.
+static bool PrepareRom(JobPtr job, Context& ctx, const RomOptions& opt, int sDown, int sVerify, int sJoin, int sCheck, std::wstring& zip,
+                       int& flashCount) {
+    bool remote = opt.release != nullptr;
+    zip = opt.localZip;
+    if (remote) {
+        const Release& rel = *opt.release;
+        std::vector<std::wstring> parts;
+        std::wstring dir = DownloadDir(ctx.settings) + L"\\" + Widen(rel.tag);
+        zip = dir + L"\\" + Widen(rel.manifest.package.name);
+        bool haveZip = FileSize(zip) == rel.manifest.package.size;
+        if (haveZip) {
+            job->Skip(sDown, "Already downloaded");
+            job->Skip(sVerify, "Already downloaded");
+        } else {
+            if (!DownloadParts(job, ctx, rel, sDown, parts)) return false;
+            if (!VerifyFiles(job, parts, rel.manifest.parts, sVerify)) return false;
+        }
+        job->Begin(sJoin);
+        if (!haveZip) {
+            std::string err;
+            if (parts.size() == 1) {
+                if (!MoveFileExW(parts[0].c_str(), zip.c_str(), MOVEFILE_REPLACE_EXISTING))
+                    return job->Fail("Cannot prepare the package");
+            } else {
+                if (!JoinVolumes(parts, zip, [&](uint64_t a, uint64_t b) { job->Progress(sJoin, (float)a / b, "Joining parts"); },
+                                 job->cancel, err))
+                    return job->Fail(err);
+                for (auto& p : parts) DeleteFileW(p.c_str());
+            }
+        }
+        std::string h = Sha256File(zip, [&](uint64_t a) {
+            job->Progress(sJoin, (float)a / rel.manifest.package.size, "Checking " + rel.manifest.package.name);
+        }, &job->cancel);
+        if (h != rel.manifest.package.sha256) {
+            DeleteFileW(zip.c_str());
+            return job->Fail("The package is damaged and was deleted. Start again to download it.");
+        }
+        job->Done(sJoin, rel.manifest.package.name);
+    }
+
+    job->Begin(sCheck);
+    std::string info, androidInfo, err;
+    flashCount = 0;
+    if (!ReadArchiveEntry(zip, "fastboot-info.txt", info, err)) return job->Fail(err);
+    if (!CheckFastbootInfo(info, err, flashCount)) return job->Fail(err);
+    if (!ReadArchiveEntry(zip, "android-info.txt", androidInfo, err)) return job->Fail(err);
+    if (androidInfo.find("require board=nezha") == std::string::npos)
+        return job->Fail("This package is not for the Xiaomi 17 Ultra.");
+    job->Done(sCheck, std::to_string(flashCount) + " partitions");
+
+    return true;
+}
+
+// Runs fastboot update on the active slot without restarting the phone, then checks the slot.
+static bool FlashRom(JobPtr job, Context& ctx, DeviceInfo& d, const std::wstring& zip, int flashCount, bool wipe, const std::string& slot,
+                     int sFlash) {
+    job->Begin(sFlash);
+    std::set<std::string> written;
+    std::string currentPart;
+    std::vector<std::string> args;
+    if (wipe) args.push_back("-w");
+    args.insert(args.end(), {"update", "--skip-reboot", Narrow(zip)});
+    int rc = Fastboot(job, ctx, d.serial, args, [&](const std::string& line) {
+        auto q1 = line.find('\'');
+        auto q2 = q1 == std::string::npos ? q1 : line.find('\'', q1 + 1);
+        if (q2 == std::string::npos) return;
+        std::string part = line.substr(q1 + 1, q2 - q1 - 1);
+        if (StartsWith(line, "Writing")) written.insert(part);
+        if (StartsWith(line, "Sending") || StartsWith(line, "Writing")) currentPart = part;
+        float p = flashCount ? (float)written.size() / flashCount : -1.0f;
+        job->Progress(sFlash, p > 1 ? 1 : p, currentPart);
+    });
+    if (rc != 0)
+        return job->Fail("Flashing stopped before it finished. The phone was not started. Keep it connected and retry from the start.");
+    d = Current(ctx);
+    std::string after = FastbootGetvar(ctx.tools, d.serial, "current-slot");
+    if (after != slot)
+        return job->Fail("The active slot changed during flashing (" + slot + " to " + after + "). The phone was not started. Retry from the start.");
+    ClearPendingFlash();
+    job->Done(sFlash, std::to_string(written.size()) + " partitions written to slot " + slot);
+
+    return true;
+}
+
+void RunRomInstall(JobPtr job, Context ctx, RomOptions opt) {
+    ActiveGuard guard(ctx.monitor);
+    bool remote = opt.release != nullptr;
+    int sDown = remote ? job->AddStep("Download") : -1;
+    int sVerify = remote ? job->AddStep("Verify download") : -1;
+    int sJoin = remote ? job->AddStep("Prepare package") : -1;
+    int sCheck = job->AddStep("Check package");
+    int sGapps = opt.gapps != GappsChoice::None ? job->AddStep("Get GApps") : -1;
+    int sBoot = job->AddStep("Restart to bootloader");
+    int sFlash = job->AddStep(opt.cleanInstall ? "Erase data and flash ROM" : "Flash ROM");
+    int sRec = opt.gapps != GappsChoice::None ? job->AddStep("Restart to recovery") : -1;
+    int sSide = opt.gapps != GappsChoice::None ? job->AddStep("Install GApps") : -1;
+    int sEnd = job->AddStep("Start Android");
+
+    DeviceInfo d;
+    if (!RequirePhone(job, ctx, d)) return;
+
+    std::wstring zip;
+    int flashCount = 0;
+    if (!PrepareRom(job, ctx, opt, sDown, sVerify, sJoin, sCheck, zip, flashCount)) return;
+
+    std::wstring gapps;
+    if (sGapps >= 0 && !GetGapps(job, ctx, opt.gapps, opt.gappsFile, sGapps, gapps)) return;
+
+    job->SetCancellable(false);
+    job->Begin(sBoot);
+    if (!RequirePhone(job, ctx, d) || !RebootToBootloader(job, ctx, d) || !BootloaderChecks(job, ctx, d)) return;
+    std::string slot = d.slot;
+    job->Done(sBoot, "Slot " + slot);
+
+    MarkUnfinished(job, d, "ROM");
+    if (!FlashRom(job, ctx, d, zip, flashCount, opt.cleanInstall, slot, sFlash)) return;
+
+    if (sSide >= 0) {
+        if (!SideloadGapps(job, ctx, d, gapps, sRec, sSide)) return;
+        job->Done(sEnd);
+    } else {
+        job->Begin(sEnd);
+        Fastboot(job, ctx, d.serial, {"reboot"});
+        job->Done(sEnd);
+    }
+    job->Finish(true, "The first start can take a few minutes.");
+}
+
+void RunImageFlash(JobPtr job, Context ctx, ImageOptions opt) {
+    ActiveGuard guard(ctx.monitor);
+    bool remote = opt.release != nullptr;
+    int sDown = remote ? job->AddStep("Download") : -1;
+    int sVerify = remote ? job->AddStep("Verify download") : -1;
+    int sUnpack = remote ? job->AddStep("Unpack images") : -1;
+    int sBoot = job->AddStep("Restart to bootloader");
+    int sFlashB = job->AddStep("Flash boot images");
+    int sFastd = job->AddStep("Restart to fastbootd");
+    int sFlashL = job->AddStep("Flash system partitions");
+    int sGapps = opt.gapps != GappsChoice::None ? job->AddStep("Get GApps") : -1;
+    int sRec = opt.gapps != GappsChoice::None ? job->AddStep("Restart to recovery") : -1;
+    int sSide = opt.gapps != GappsChoice::None ? job->AddStep("Install GApps") : -1;
+    int sEnd = job->AddStep("Start Android");
+
+    DeviceInfo d;
+    if (!RequirePhone(job, ctx, d)) return;
+
+    std::wstring folder = opt.localFolder;
+    std::map<std::string, std::string> fileFor;  // partition -> file name
+    if (remote) {
+        const Release& rel = *opt.release;
+        if (!rel.manifest.requiresRom.empty() && d.romBuild != rel.manifest.requiresRom)
+            return (void)job->Fail("This kernel needs the ROM build " + rel.manifest.requiresRom +
+                                   ". Install that ROM first.");
+        std::vector<std::wstring> parts;
+        if (!DownloadParts(job, ctx, rel, sDown, parts)) return;
+        if (!VerifyFiles(job, parts, rel.manifest.parts, sVerify)) return;
+        folder = DownloadDir(ctx.settings) + L"\\" + Widen(rel.tag) + L"\\images";
+        EnsureDir(folder);
+        std::vector<std::string> names;
+        for (auto& im : rel.manifest.images) names.push_back(im.file);
+        job->Begin(sUnpack);
+        std::string err;
+        if (!ExtractArchive(parts, names, folder,
+                            [&](const std::string& e, uint64_t a, uint64_t b) { job->Progress(sUnpack, b ? (float)a / b : -1, e); },
+                            job->cancel, err))
+            return (void)job->Fail(err);
+        for (auto& im : rel.manifest.images) {
+            std::wstring p = folder + L"\\" + Widen(im.file);
+            if (FileSize(p) != im.size || Sha256File(p) != im.sha256)
+                return (void)job->Fail(im.file + " does not match the package list.");
+            fileFor[im.partition] = im.file;
+        }
+        job->Done(sUnpack, std::to_string(rel.manifest.images.size()) + " images checked");
+    } else {
+        for (auto& p : LocalImages(folder)) fileFor[p] = p + ".img";
+        if (fileFor.empty()) return (void)job->Fail("No flashable images found in the folder.");
+    }
+
+    std::vector<std::string> boot, logical;
+    for (auto& p : kBootStage)
+        if (fileFor.count(p)) boot.push_back(p);
+    for (auto& p : kLogical)
+        if (fileFor.count(p)) logical.push_back(p);
+
+    std::wstring gapps;
+    if (sGapps >= 0 && !GetGapps(job, ctx, opt.gapps, opt.gappsFile, sGapps, gapps)) return;
+
+    job->SetCancellable(false);
+    job->Begin(sBoot);
+    if (!RequirePhone(job, ctx, d) || !RebootToBootloader(job, ctx, d) || !BootloaderChecks(job, ctx, d)) return;
+    std::string slot = d.slot;
+    job->Done(sBoot, "Slot " + slot);
+    MarkUnfinished(job, d, remote ? "Kernel" : "Images");
+
+    auto flashList = [&](int step, const std::vector<std::string>& list) {
+        job->Begin(step);
+        for (size_t i = 0; i < list.size(); i++) {
+            job->Progress(step, (float)i / list.size(), list[i]);
+            if (!FlashOne(job, ctx, d, list[i], folder + L"\\" + Widen(fileFor[list[i]])))
+                return job->Fail("Flashing " + list[i] + " failed. The phone was not started. Keep it connected and retry from the start.");
+        }
+        job->Done(step, std::to_string(list.size()) + " images");
+        return true;
+    };
+
+    if (boot.empty()) job->Skip(sFlashB, "None in this package");
+    else if (!flashList(sFlashB, boot)) return;
+
+    if (logical.empty()) {
+        job->Skip(sFastd, "Not needed");
+        job->Skip(sFlashL, "None in this package");
+    } else {
+        job->Begin(sFastd);
+        Fastboot(job, ctx, d.serial, {"reboot", "fastboot"});
+        if (!WaitMode(job, ctx, {Mode::FastbootD}, 120, d))
+            return (void)job->Fail("The phone did not reach fastbootd. It was not started. Retry from the start.");
+        if (FastbootGetvar(ctx.tools, d.serial, "product") != kProduct ||
+            FastbootGetvar(ctx.tools, d.serial, "current-slot") != slot)
+            return (void)job->Fail("Phone or slot check failed in fastbootd. The phone was not started. Retry from the start.");
+        job->Done(sFastd);
+        if (!flashList(sFlashL, logical)) return;
+    }
+    ClearPendingFlash();
+
+    if (sSide >= 0) {
+        if (!SideloadGapps(job, ctx, d, gapps, sRec, sSide)) return;
+        job->Done(sEnd);
+    } else {
+        job->Begin(sEnd);
+        Fastboot(job, ctx, d.serial, {"reboot"});
+        job->Done(sEnd);
+    }
+    job->Finish(true);
+}
+
+struct FirmwareItem {
+    std::string target, file;
+};
+
+// Downloads, unpacks and checks the firmware images. Fills the flash plan in the proven order.
+static bool PrepareFirmware(JobPtr job, Context& ctx, const Release& rel, const FirmwareOptions& opt, int sDown, int sVerify, int sUnpack,
+                            std::vector<FirmwareItem>& plan, std::wstring& folder) {
+    std::vector<std::wstring> parts;
+    if (!DownloadParts(job, ctx, rel, sDown, parts)) return false;
+    if (!VerifyFiles(job, parts, rel.manifest.parts, sVerify)) return false;
+
+    std::string variant = opt.modem == ModemChoice::Global ? "global" : "cn";
+    plan.clear();
+    std::vector<std::string> names;
+    for (auto& f : kFirmware) {
+        std::string p = f.partition;
+        if (opt.modemOnly && p != "modemfirmware") continue;
+        for (auto& im : rel.manifest.images) {
+            bool match = im.partition == p && (p == "modemfirmware" ? im.variant == variant : im.variant.empty());
+            if (match) {
+                plan.push_back({p + "_ab", im.file});
+                names.push_back(im.file);
+            }
+        }
+    }
+    folder = DownloadDir(ctx.settings) + L"\\" + Widen(rel.tag) + L"\\images";
+    EnsureDir(folder);
+    job->Begin(sUnpack);
+    std::string err;
+    if (!ExtractArchive(parts, names, folder,
+                        [&](const std::string& e, uint64_t a, uint64_t b) { job->Progress(sUnpack, b ? (float)a / b : -1, e); },
+                        job->cancel, err))
+        return job->Fail(err);
+    for (auto& im : rel.manifest.images) {
+        bool used = false;
+        for (auto& n : names) used = used || n == im.file;
+        if (!used) continue;
+        std::wstring p = folder + L"\\" + Widen(im.file);
+        if (FileSize(p) != im.size || Sha256File(p) != im.sha256)
+            return job->Fail(im.file + " does not match the package list.");
+    }
+    job->Done(sUnpack, std::to_string(plan.size()) + " images checked");
+
+    return true;
+}
+
+static bool CheckAnti(JobPtr job, Context& ctx, DeviceInfo& d, const Release& rel, int sCheck) {
+    std::string anti = FastbootGetvar(ctx.tools, d.serial, "anti");
+    if (anti.empty() || atoi(anti.c_str()) > rel.manifest.anti)
+        return job->Fail("Anti-rollback check failed (phone " + (anti.empty() ? std::string("unknown") : anti) +
+                               ", package " + std::to_string(rel.manifest.anti) + "). Nothing was flashed.");
+    job->Done(sCheck, "Anti-rollback " + anti);
+    return true;
+}
+
+static bool FlashFirmwarePlan(JobPtr job, Context& ctx, DeviceInfo& d, const std::vector<FirmwareItem>& plan, const std::wstring& folder,
+                              int sFlash) {
+    job->Begin(sFlash);
+    for (size_t i = 0; i < plan.size(); i++) {
+        job->Progress(sFlash, (float)i / plan.size(), plan[i].target);
+        if (!FlashOne(job, ctx, d, plan[i].target, folder + L"\\" + Widen(plan[i].file)))
+            return job->Fail("Flashing " + plan[i].target + " failed. Do not restart the phone. Keep it connected and retry from the start.");
+    }
+    job->Done(sFlash, std::to_string(plan.size()) + " images");
+    return true;
+}
+
+void RunFirmwareFlash(JobPtr job, Context ctx, FirmwareOptions opt) {
+    ActiveGuard guard(ctx.monitor);
+    const Release& rel = *opt.release;
+    int sDown = job->AddStep("Download");
+    int sVerify = job->AddStep("Verify download");
+    int sUnpack = job->AddStep("Unpack images");
+    int sBoot = job->AddStep("Restart to bootloader");
+    int sCheck = job->AddStep("Check phone");
+    int sFlash = job->AddStep(opt.modemOnly ? "Flash modem" : "Flash firmware");
+
+    DeviceInfo d;
+    if (!RequirePhone(job, ctx, d)) return;
+    std::vector<FirmwareItem> plan;
+    std::wstring folder;
+    if (!PrepareFirmware(job, ctx, rel, opt, sDown, sVerify, sUnpack, plan, folder)) return;
+
+    job->SetCancellable(false);
+    job->Begin(sBoot);
+    if (!RequirePhone(job, ctx, d) || !RebootToBootloader(job, ctx, d)) return;
+    job->Done(sBoot);
+
+    job->Begin(sCheck);
+    if (!BootloaderChecks(job, ctx, d)) return;
+    if (!CheckAnti(job, ctx, d, rel, sCheck)) return;
+
+    MarkUnfinished(job, d, opt.modemOnly ? "Modem" : "Firmware");
+    if (!FlashFirmwarePlan(job, ctx, d, plan, folder, sFlash)) return;
+    ClearPendingFlash();
+    job->Finish(true, "The phone stays in the bootloader. Install the ROM or restart it from Device.");
+}
+
+void RunFirstInstall(JobPtr job, Context ctx, FirstInstallOptions opt) {
+    ActiveGuard guard(ctx.monitor);
+    const Release& fwRel = *opt.firmware.release;
+    int sFwDown = job->AddStep("Download firmware");
+    int sFwVerify = job->AddStep("Verify firmware");
+    int sFwUnpack = job->AddStep("Unpack firmware");
+    int sDown = job->AddStep("Download ROM");
+    int sVerify = job->AddStep("Verify ROM");
+    int sJoin = job->AddStep("Prepare ROM");
+    int sCheck = job->AddStep("Check ROM");
+    int sGapps = opt.rom.gapps != GappsChoice::None ? job->AddStep("Get GApps") : -1;
+    int sBoot = job->AddStep("Restart to bootloader");
+    int sAnti = job->AddStep("Check phone");
+    int sFw = job->AddStep("Flash firmware");
+    int sFlash = job->AddStep("Erase data and flash ROM");
+    int sRec = sGapps >= 0 ? job->AddStep("Restart to recovery") : -1;
+    int sSide = sGapps >= 0 ? job->AddStep("Install GApps") : -1;
+    int sEnd = job->AddStep("Start Android");
+
+    DeviceInfo d;
+    if (!RequirePhone(job, ctx, d)) return;
+    std::vector<FirmwareItem> plan;
+    std::wstring folder;
+    if (!PrepareFirmware(job, ctx, fwRel, opt.firmware, sFwDown, sFwVerify, sFwUnpack, plan, folder)) return;
+    std::wstring zip;
+    int flashCount = 0;
+    if (!PrepareRom(job, ctx, opt.rom, sDown, sVerify, sJoin, sCheck, zip, flashCount)) return;
+    std::wstring gapps;
+    if (sGapps >= 0 && !GetGapps(job, ctx, opt.rom.gapps, opt.rom.gappsFile, sGapps, gapps)) return;
+
+    job->SetCancellable(false);
+    job->Begin(sBoot);
+    if (!RequirePhone(job, ctx, d) || !RebootToBootloader(job, ctx, d)) return;
+    job->Done(sBoot);
+    job->Begin(sAnti);
+    if (!BootloaderChecks(job, ctx, d) || !CheckAnti(job, ctx, d, fwRel, sAnti)) return;
+    std::string slot = d.slot;
+
+    MarkUnfinished(job, d, "First install");
+    if (!FlashFirmwarePlan(job, ctx, d, plan, folder, sFw)) return;
+    // The proven firmware script leaves the phone in the bootloader and the ROM is flashed next, without a restart.
+    if (!FlashRom(job, ctx, d, zip, flashCount, true, slot, sFlash)) return;
+
+    if (sSide >= 0) {
+        if (!SideloadGapps(job, ctx, d, gapps, sRec, sSide)) return;
+        job->Done(sEnd);
+    } else {
+        job->Begin(sEnd);
+        Fastboot(job, ctx, d.serial, {"reboot"});
+        job->Done(sEnd);
+    }
+    job->Finish(true, "The first start can take a few minutes.");
+}
+
+void RunBackup(JobPtr job, Context ctx, BackupOptions opt) {
+    ActiveGuard guard(ctx.monitor);
+    bool root = opt.method == BackupMethod::Root;
+    int sAccess = job->AddStep(root ? "Get root access" : "Restart to recovery");
+    int sList = job->AddStep("Find partitions");
+    int sCopy = job->AddStep("Copy partitions");
+    int sCheck = job->AddStep("Verify copies");
+    int sBack = root ? -1 : job->AddStep("Start Android");
+
+    DeviceInfo d;
+    if (!RequirePhone(job, ctx, d)) return;
+    auto shell = [&](const std::string& cmd) {
+        std::string full = root ? "su -c '" + cmd + "'" : cmd;
+        return AdbShell(ctx.tools, d.serial, full);
+    };
+
+    job->Begin(sAccess);
+    if (root) {
+        if (d.mode != Mode::Android) return (void)job->Fail("Start Android on the phone first.");
+        job->Hint("Allow root access for Shell on the phone.");
+        if (shell("id").find("uid=0") == std::string::npos)
+            return (void)job->Fail("Root access was not granted. Use the Lineage recovery method instead.");
+    } else {
+        if (d.mode != Mode::Recovery) {
+            if (d.mode == Mode::Bootloader || d.mode == Mode::FastbootD) Fastboot(job, ctx, d.serial, {"reboot", "recovery"});
+            else Adb(job, ctx, d.serial, {"reboot", "recovery"});
+            if (!WaitMode(job, ctx, {Mode::Recovery}, 180, d)) return (void)job->Fail("Recovery did not answer over USB.");
+        }
+        if (AdbShell(ctx.tools, d.serial, "id").find("uid=0") == std::string::npos)
+            return (void)job->Fail("Recovery does not give root access over USB.");
+    }
+    job->Done(sAccess);
+
+    job->Begin(sList);
+    std::string slot = Trim(shell("getprop ro.boot.slot_suffix"));
+    struct Part {
+        std::string name, path;
+        uint64_t size = 0;
+    };
+    std::vector<Part> parts;
+    auto add = [&](const std::string& name, const std::string& path) { parts.push_back({name, path}); };
+    if (opt.deviceData)
+        for (auto& p : kDeviceData) add(p, "/dev/block/by-name/" + p);
+    if (opt.firmware)
+        for (auto& f : kFirmware) add(std::string(f.partition) + slot, "/dev/block/by-name/" + std::string(f.partition) + slot);
+    if (opt.bootImages)
+        for (auto& p : kBootStage) add(p + slot, "/dev/block/by-name/" + p + slot);
+    if (opt.system)
+        for (auto& p : kLogical) add(p + slot, "/dev/block/mapper/" + p + slot);
+    std::vector<Part> present;
+    uint64_t total = 0;
+    std::vector<std::string> missing;
+    for (auto& p : parts) {
+        std::string s = Trim(shell("blockdev --getsize64 " + p.path + " 2>/dev/null"));
+        p.size = strtoull(s.c_str(), nullptr, 10);
+        if (p.size == 0) {
+            missing.push_back(p.name);
+            continue;
+        }
+        total += p.size;
+        present.push_back(p);
+    }
+    if (present.empty()) return (void)job->Fail("No partitions found to back up.");
+    ULARGE_INTEGER freeBytes{};
+    EnsureDir(opt.folder);
+    GetDiskFreeSpaceExW(opt.folder.c_str(), &freeBytes, nullptr, nullptr);
+    if (freeBytes.QuadPart < total + (512ull << 20))
+        return (void)job->Fail("Not enough free space. Needed " + FormatBytes(total) + ".");
+    for (auto& m : missing) job->Log("Not present on this phone: " + m);
+    job->Done(sList, std::to_string(present.size()) + " partitions, " + FormatBytes(total));
+
+    job->Begin(sCopy);
+    uint64_t before = 0;
+    for (auto& p : present) {
+        std::wstring out = opt.folder + L"\\" + Widen(p.name) + L".img";
+        std::string cmd = "dd if=" + p.path + " bs=4194304 2>/dev/null";
+        if (root) cmd = "su -c '" + cmd + "'";
+        job->Log("Copying " + p.name);
+        RunProcess(ctx.tools.adb, {"-s", d.serial, "exec-out", cmd}, nullptr, out, [&](uint64_t n) {
+            job->Progress(sCopy, (float)(before + n) / total, p.name + ", " + FormatBytes(before + n) + " of " + FormatBytes(total));
+        });
+        if (FileSize(out) != p.size) return (void)job->Fail("Copy of " + p.name + " is incomplete.");
+        before += p.size;
+    }
+    job->Done(sCopy, FormatBytes(total));
+
+    job->Begin(sCheck);
+    std::ofstream sums(opt.folder + L"\\SHA256SUMS.txt");
+    for (size_t i = 0; i < present.size(); i++) {
+        auto& p = present[i];
+        job->Progress(sCheck, (float)i / present.size(), p.name);
+        std::string remote = Trim(shell("sha256sum " + p.path)).substr(0, 64);
+        std::string local = Sha256File(opt.folder + L"\\" + Widen(p.name) + L".img");
+        if (remote != local) return (void)job->Fail("The copy of " + p.name + " does not match the phone.");
+        sums << local << "  " << p.name << ".img\n";
+    }
+    job->Done(sCheck, "All copies match the phone");
+
+    if (sBack >= 0) {
+        job->Begin(sBack);
+        Adb(job, ctx, d.serial, {"reboot"});
+        job->Done(sBack);
+    }
+    job->Finish(true, "Saved to " + Narrow(opt.folder));
+}
+
+void RunReboot(JobPtr job, Context ctx, Mode target) {
+    ActiveGuard guard(ctx.monitor);
+    int s = job->AddStep(std::string("Restart to ") + ModeName(target));
+    DeviceInfo d;
+    if (!RequirePhone(job, ctx, d)) return;
+    PendingFlash pending;
+    if (target == Mode::Android && LoadPendingFlash(pending) && pending.serial == d.serial)
+        return (void)job->Fail("The last " + pending.what + " flash on this phone did not finish. Retry it before starting Android.");
+    job->Begin(s);
+    bool fb = d.mode == Mode::Bootloader || d.mode == Mode::FastbootD;
+    std::vector<std::string> args = {"reboot"};
+    switch (target) {
+        case Mode::Recovery: args.push_back("recovery"); break;
+        case Mode::Bootloader: args.push_back("bootloader"); break;
+        case Mode::FastbootD: args.push_back("fastboot"); break;
+        case Mode::Sideload:
+            if (fb) return (void)job->Fail("Restart to recovery first.");
+            args.push_back("sideload");
+            break;
+        default: break;
+    }
+    int rc = fb ? Fastboot(job, ctx, d.serial, args) : Adb(job, ctx, d.serial, args);
+    if (rc != 0) return (void)job->Fail("The phone did not accept the command.");
+    if (target != Mode::Android && target != Mode::None) {
+        if (!WaitMode(job, ctx, {target}, 120, d)) return (void)job->Fail("The phone did not reach " + std::string(ModeName(target)) + ".");
+    }
+    job->Done(s);
+    job->Finish(true);
+}
