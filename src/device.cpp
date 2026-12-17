@@ -1,5 +1,7 @@
 #include "device.h"
 
+#include "diag.h"
+
 #include <algorithm>
 
 #include "partitions.h"
@@ -21,6 +23,7 @@ const char* ModeName(Mode m) {
 std::string AdbShell(const PlatformTools& t, const std::string& serial, const std::string& cmd, int* exitCode) {
     auto r = RunProcess(t.adb, {"-s", serial, "shell", cmd});
     if (exitCode) *exitCode = r.exitCode;
+    if (DiagJobActive()) Diag("  adb shell " + cmd + " -> [" + std::to_string(r.exitCode) + "] " + Trim(r.output).substr(0, 400));
     return Trim(r.output);
 }
 
@@ -28,8 +31,13 @@ std::string FastbootGetvar(const PlatformTools& t, const std::string& serial, co
     auto r = RunProcess(t.fastboot, {"-s", serial, "getvar", var});
     for (auto& line : SplitLines(r.output)) {
         std::string prefix = var + ":";
-        if (StartsWith(line, prefix)) return Trim(line.substr(prefix.size()));
+        if (StartsWith(line, prefix)) {
+            std::string v = Trim(line.substr(prefix.size()));
+            if (DiagJobActive()) Diag("  fastboot getvar " + var + " -> " + v);
+            return v;
+        }
     }
+    if (DiagJobActive()) Diag("  fastboot getvar " + var + " -> no answer [" + std::to_string(r.exitCode) + "]");
     return {};
 }
 
@@ -62,6 +70,7 @@ void DeviceMonitor::Invalidate() {
 }
 
 void DeviceMonitor::Refresh() {
+    std::lock_guard<std::mutex> once(refreshMu_);
     PlatformTools t;
     {
         std::lock_guard<std::mutex> l(mu_);
@@ -178,6 +187,14 @@ void DeviceMonitor::Refresh() {
         if (next.mode == Mode::Bootloader) next.anti = FastbootGetvar(t, next.serial, "anti");
     }
 
+    if (next.mode == Mode::None) {
+        Diag(std::string("Phone: none") + (next.otherModel ? ", another phone model is connected" : ""));
+    } else {
+        Diag("Phone: " + next.serial + ", " + ModeName(next.mode) + ", slot " + next.slot + ", rom " + next.romVersion + ", kernel " + next.kernel +
+             ", patch " + next.securityPatch + ", region " + next.region + ", unlocked " + next.unlocked +
+             (next.anti.empty() ? "" : ", anti " + next.anti) + ", su " + (next.suPresent ? "yes" : "no") + ", gapps " + (next.gapps ? "yes" : "no") +
+             ", phones of this model " + std::to_string(next.count) + (next.otherModel ? ", another model also connected" : ""));
+    }
     std::lock_guard<std::mutex> l(mu_);
     info_ = next;
     detailsFor_ = key;

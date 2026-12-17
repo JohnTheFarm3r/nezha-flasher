@@ -1,5 +1,7 @@
 #include "flows.h"
 
+#include "diag.h"
+
 #include <windows.h>
 
 #include <chrono>
@@ -26,10 +28,12 @@ struct ActiveGuard {
     DeviceMonitor* m;
     explicit ActiveGuard(DeviceMonitor* mon) : m(mon) {
         g_jobActive = true;
+        DiagSetJob(true);
         m->Lock(true);
     }
     ~ActiveGuard() {
         m->Lock(false);
+        DiagSetJob(false);
         g_jobActive = false;
     }
 };
@@ -68,6 +72,7 @@ int Fastboot(JobPtr& job, Context& ctx, const std::string& serial, std::vector<s
         job->Log("  " + line);
         if (onLine) onLine(line);
     });
+    Diag("  fastboot exit code " + std::to_string(r.exitCode));
     return r.exitCode;
 }
 
@@ -78,12 +83,17 @@ int Adb(JobPtr& job, Context& ctx, const std::string& serial, std::vector<std::s
     for (auto& a : args) shown += " " + a;
     job->Log(shown);
     auto r = RunProcess(ctx.tools.adb, full, [&](const std::string& line) { job->Log("  " + line); });
+    Diag("  adb exit code " + std::to_string(r.exitCode));
     return r.exitCode;
 }
 
 // The selected phone must be connected. Only phones reporting the Xiaomi 17 Ultra codename are listed.
 bool RequirePhone(JobPtr& job, Context& ctx, DeviceInfo& d) {
-    d = Current(ctx);
+    for (int i = 0; i < 5; i++) {  // a phone that just changed mode can take a moment to answer
+        d = Current(ctx);
+        if (d.mode != Mode::None) break;
+        std::this_thread::sleep_for(std::chrono::seconds(1));
+    }
     if (d.mode == Mode::None) return job->Fail("Phone not found. Connect it with a USB cable.");
     if (d.mode == Mode::Unauthorized) return job->Fail("Allow USB debugging on the phone, then start again.");
     return true;
@@ -713,7 +723,11 @@ void RunBackup(JobPtr job, Context ctx, BackupOptions opt) {
         uint64_t size = 0;
     };
     std::vector<Part> parts;
-    auto add = [&](const std::string& name, const std::string& path) { parts.push_back({name, path}); };
+    auto add = [&](const std::string& name, const std::string& path) {
+        for (auto& p : parts)
+            if (p.name == name) return;  // pvmfw is both firmware and a boot image
+        parts.push_back({name, path});
+    };
     if (opt.deviceData)
         for (auto& p : kDeviceData) add(p, "/dev/block/by-name/" + p);
     if (opt.firmware)

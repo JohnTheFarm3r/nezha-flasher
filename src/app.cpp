@@ -1,5 +1,7 @@
 #include "app.h"
 
+#include "diag.h"
+
 #include <windows.h>
 
 #include <atomic>
@@ -24,7 +26,7 @@ namespace app {
 namespace {
 
 enum class Page { Home, Install, Firmware, Backup, Device, Settings };
-enum class Confirm { None, EraseData, StartFirst, StartRom, StartKernel, StartLocal, StartFirmware, StartBackup };
+enum class Confirm { None, Reboot, EraseData, StartFirst, StartRom, StartKernel, StartLocal, StartFirmware, StartBackup };
 
 HWND g_hwnd = nullptr;
 Page g_page = Page::Home;
@@ -64,6 +66,8 @@ bool g_bData = true, g_bFirmware = true, g_bBoot = false, g_bSystem = false;
 // Dialog
 Confirm g_confirm = Confirm::None;
 char g_eraseBuf[16];
+Mode g_rebootTarget = Mode::None;
+std::string g_rebootTitle;
 
 std::vector<const Release*> ReleasesOf(ReleaseKind k) {
     std::vector<const Release*> out;
@@ -86,6 +90,13 @@ void FetchReleases() {
         std::lock_guard<std::mutex> l(g_mu);
         if (ok) g_releases = std::move(rel);
         g_fetchError = ok ? "" : err;
+        if (ok) {
+            std::string list;
+            for (auto& r : g_releases) list += " " + r.tag + (r.manifest.valid ? "" : "(invalid: " + r.manifest.error + ")");
+            Diag("Releases checked:" + (list.empty() ? std::string(" none") : list));
+        } else {
+            Diag("Release check failed: " + err);
+        }
         time_t t = time(nullptr);
         tm lt;
         localtime_s(&lt, &t);
@@ -376,12 +387,13 @@ void PageInstall(const DeviceInfo& d) {
     if (g_installTab == 0) {
         BeginCard("mode", left);
         SectionLabel("TYPE");
-        std::string onPhone = d.mode != Mode::Android ? "" : d.romVersion.empty() ? "  ·  This phone runs another system" : "  ·  This phone runs this ROM";
-        if (OptionRow("mu", "Update", "Flashes the new ROM. Keeps your data, firmware and modem." + std::string(mode == 0 ? onPhone : ""), mode == 0))
+        bool known = d.mode == Mode::Android;
+        bool onRom = !d.romVersion.empty();
+        if (OptionRow("mu", known && onRom ? "Update  ·  this phone runs this ROM" : "Update",
+                      "Flashes the new ROM. Keeps your data, firmware and modem.", mode == 0))
             g_installMode = 0;
-        if (OptionRow("mf", "First install", "Coming from HyperOS. Flashes firmware and modem, then the ROM, and erases all data." +
-                                                 std::string(mode == 1 ? onPhone : ""),
-                      mode == 1))
+        if (OptionRow("mf", known && !onRom ? "First install  ·  this phone runs HyperOS" : "First install",
+                      "Coming from HyperOS. Flashes firmware and modem, then the ROM, and erases all data.", mode == 1))
             g_installMode = 1;
         EndCard();
     }
@@ -648,8 +660,9 @@ void PageDevice(const DeviceInfo& d) {
         ImVec2 q = ImGui::GetItemRectMax();
         ImGui::SetCursorScreenPos(p);
         if (ImGui::InvisibleButton("hit", ImVec2(w, q.y - p.y)) && enabled) {
-            Mode target = t.target;
-            StartJob(std::string("Restart to ") + t.title, [target](JobPtr j, Context c) { RunReboot(j, c, target); }, false);
+            g_rebootTarget = t.target;
+            g_rebootTitle = t.title;
+            g_confirm = Confirm::Reboot;
         }
         if (ImGui::IsItemHovered() && enabled) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
         ImGui::PopID();
@@ -692,6 +705,12 @@ void PageSettings() {
     ImGui::SameLine();
     if (Button("Open folder")) OpenFolder(DownloadDir(g_settings));
     EndCard();
+    BeginCard("diag", w);
+    SectionLabel("DIAGNOSTICS");
+    TextWrapped("Every session is logged here: phone state, each command and its output, and every step. The newest 30 logs are kept.", col::muted, 12.5f);
+    TextWrapped(Narrow(DiagFolder()), col::muted, 12.5f);
+    if (Button("Open logs folder")) OpenFolder(DiagFolder());
+    EndCard();
     if (Button("Save", true, S(140))) SaveSettings(g_settings);
 }
 
@@ -705,7 +724,10 @@ void JobView() {
     ImGui::SameLine();
     ImGui::SetCursorPosX(ImGui::GetWindowContentRegionMax().x - S(150));
     if (s.running) {
-        if (Button(g_job->cancel ? "Cancelling" : "Cancel", false, S(150), s.cancellable && !g_job->cancel)) g_job->cancel = true;
+        if (Button(g_job->cancel ? "Cancelling" : "Cancel", false, S(150), s.cancellable && !g_job->cancel)) {
+            g_job->cancel = true;
+            Diag("User pressed Cancel");
+        }
     } else {
         if (Button("Close", false, S(150))) {
             g_job.reset();
@@ -758,13 +780,17 @@ void JobView() {
         const Step* cur = nullptr;
         for (auto& st : s.steps)
             if (st.state == StepState::Running) cur = &st;
+        ImVec2 tp = ImGui::GetCursorScreenPos();
+        float inner = AvailW();
         Text(cur ? cur->title : "Starting", col::text, g_fonts.bold, 16);
         if (cur && cur->progress >= 0) {
-            ImGui::SameLine();
             char pct[16];
             snprintf(pct, sizeof(pct), "%d%%", (int)(cur->progress * 100));
-            ImGui::SetCursorPosX(ImGui::GetCursorStartPos().x + right - S(60));
-            Text(pct, col::muted, nullptr, 13);
+            ImVec2 tmax = ImGui::GetItemRectMax();
+            ImGui::PushFont(g_fonts.semibold, 13);
+            float pw = ImGui::CalcTextSize(pct).x;
+            ImGui::GetWindowDrawList()->AddText(ImVec2(IM_ROUND(tp.x + inner - pw), TextTopFor((tp.y + tmax.y) / 2)), col::muted, pct);
+            ImGui::PopFont();
         }
         ImGui::Dummy(ImVec2(0, S(2)));
         ProgressBar(cur ? cur->progress : -1);
@@ -780,29 +806,44 @@ void JobView() {
     } else {
         Text(icon::warning + std::string("  Stopped"), col::danger, g_fonts.bold, 16);
         TextWrapped(s.error, col::text, 13.5f);
+        TextWrapped("Everything that happened is saved in the diagnostics log.", col::muted, 12.5f);
+        ImGui::Dummy(ImVec2(0, S(4)));
         if (g_retry) {
-            ImGui::Dummy(ImVec2(0, S(4)));
             if (Button("Retry from the start", true)) {
                 g_retry();
                 return;
             }
+            ImGui::SameLine();
         }
+        if (Button("Open logs folder", false)) OpenFolder(DiagFolder());
     }
     EndCard();
     float h = ImGui::GetContentRegionAvail().y - S(4);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, col::well);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(14), S(12)));
-    ImGui::BeginChild("log", ImVec2(right, ImMax(h, S(160))), ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_Borders);
-    SectionLabel("DETAILS");
-    ImGui::SameLine();
-    ImGui::SetCursorPosX(right - S(90));
-    ImGui::PushFont(nullptr, 12);
-    if (ImGui::SmallButton("Copy")) {
-        std::string all;
-        for (auto& l : s.log) all += l + "\n";
-        ImGui::SetClipboardText(all.c_str());
+    {
+        ImVec2 hp = ImGui::GetCursorScreenPos();
+        SectionLabel("DETAILS");
+        ImGui::PushFont(g_fonts.semibold, 12);
+        ImVec2 ts = ImGui::CalcTextSize("Copy log");
+        ImGui::PopFont();
+        ImVec2 bp(hp.x + right - ts.x - S(4), hp.y);
+        ImGui::SetCursorScreenPos(bp);
+        bool copy = ImGui::InvisibleButton("copylog", ImVec2(ts.x + S(4), ts.y + S(2)));
+        bool hov = ImGui::IsItemHovered();
+        ImGui::PushFont(g_fonts.semibold, 12);
+        ImGui::GetWindowDrawList()->AddText(ImVec2(bp.x + S(2), bp.y), hov ? col::text : col::accent, "Copy log");
+        ImGui::PopFont();
+        if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        if (copy) {
+            std::string all;
+            for (auto& l : s.log) all += l + "\n";
+            ImGui::SetClipboardText(all.c_str());
+        }
+        ImGui::SetCursorScreenPos(ImVec2(hp.x, ImGui::GetCursorScreenPos().y));
     }
-    ImGui::PopFont();
+    h = ImGui::GetContentRegionAvail().y - S(4);
+    ImGui::BeginChild("log", ImVec2(right, ImMax(h, S(160))), ImGuiChildFlags_AlwaysUseWindowPadding | ImGuiChildFlags_Borders);
     ImGui::PushFont(g_fonts.mono, 12.5f);
     ImGui::PushStyleColor(ImGuiCol_Text, col::muted);
     for (auto& l : s.log) ImGui::TextUnformatted(l.c_str());
@@ -836,7 +877,24 @@ void ConfirmDialog(const DeviceInfo& d) {
             Text("Phone", col::label, nullptr, 12);
             Text("Xiaomi 17 Ultra  ·  " + d.serial + (d.slot.empty() ? "" : "  ·  slot " + d.slot), col::text, g_fonts.semibold, 14);
         };
-        if (g_confirm == Confirm::EraseData) {
+        if (g_confirm == Confirm::Reboot) {
+            Text("Restart to " + g_rebootTitle + "?", col::text, g_fonts.bold, 20);
+            ImGui::Dummy(ImVec2(0, S(2)));
+            phoneLine();
+            ImGui::Dummy(ImVec2(0, S(2)));
+            TextWrapped("The phone restarts now. Apps that are open on it are closed.", col::muted, 13.5f);
+            ImGui::Dummy(ImVec2(0, S(8)));
+            if (Button("Cancel", false, bw)) close();
+            ImGui::SameLine();
+            if (Button("Restart", true, bw)) {
+                Mode target = g_rebootTarget;
+                std::string title = g_rebootTitle;
+                Diag("User confirmed: Restart to " + title + ". Phone " + d.serial + " in " + ModeName(d.mode));
+                close();
+                g_monitor.Select(d.serial);
+                StartJob("Restart to " + title, [target](JobPtr j, Context c) { RunReboot(j, c, target); }, false);
+            }
+        } else if (g_confirm == Confirm::EraseData) {
             Text("Erase all data?", col::text, g_fonts.bold, 20);
             TextWrapped("A clean install erases the phone's storage. Apps, photos, messages and files on the phone are deleted and cannot be restored.", col::muted, 13.5f);
             Text("Type ERASE to continue", col::label, nullptr, 12);
@@ -881,7 +939,7 @@ void ConfirmDialog(const DeviceInfo& d) {
                 data = "All data on the phone will be erased.";
                 dataCol = col::danger;
             }
-            Text("Package", col::label, nullptr, 12);
+            Text(g_confirm == Confirm::StartBackup ? "Folder" : "Package", col::label, nullptr, 12);
             TextWrapped(what, col::text, 13.5f);
             ImGui::Dummy(ImVec2(0, S(2)));
             Text(data, dataCol, g_fonts.semibold, 13.5f);
@@ -899,6 +957,7 @@ void ConfirmDialog(const DeviceInfo& d) {
             if (Button("Cancel", false, bw)) close();
             ImGui::SameLine();
             if (Button("Start", true, bw, typed)) {
+                Diag("User confirmed: " + std::string(title) + " " + what + ". " + data + " Phone " + d.serial + " slot " + d.slot);
                 Confirm which = g_confirm;
                 close();
                 g_monitor.Select(d.serial);
@@ -967,8 +1026,11 @@ void ConfirmDialog(const DeviceInfo& d) {
 
 void Init(HWND__* hwnd) {
     g_hwnd = hwnd;
+    DiagOpen();
+    Diag(std::string("LOS Xiaomi 17 Ultra Flasher ") + kAppVersion + " started");
     g_settings = LoadSettings();
     g_hasPending = LoadPendingFlash(g_pending);
+    if (g_hasPending) Diag("Unfinished flash recorded: " + g_pending.what + " on " + g_pending.serial + ", started " + g_pending.date);
     if (g_settings.checkOnStart) FetchReleases();
     g_pollThread = std::thread([] {
         static std::atomic<bool> noCancel{false};
@@ -981,10 +1043,12 @@ void Init(HWND__* hwnd) {
             g_tools = t;
             g_monitor.SetTools(t);
             g_toolsReady = true;
+            Diag("Platform tools " + t.version + " ready, signed by Google");
         } else {
             std::lock_guard<std::mutex> l(g_mu);
             g_toolsError = err;
             g_toolsStatus = "Platform tools missing";
+            Diag("Platform tools failed: " + err);
         }
         while (!g_quit) {
             if (g_toolsReady && !g_jobActive) g_monitor.Refresh();

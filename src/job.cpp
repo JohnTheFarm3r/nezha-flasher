@@ -1,8 +1,11 @@
 #include "job.h"
 
+#include "diag.h"
+
 Job::Job(std::string title) {
     s_.title = std::move(title);
     s_.running = true;
+    Diag("=== Job: " + s_.title);
 }
 
 JobSnapshot Job::Snapshot() {
@@ -21,6 +24,7 @@ void Job::Begin(int i, const std::string& detail) {
     s_.steps[i].state = StepState::Running;
     s_.steps[i].progress = -1.0f;
     if (!detail.empty()) s_.steps[i].detail = detail;
+    Diag("Step started: " + s_.steps[i].title + (detail.empty() ? "" : " (" + detail + ")"));
     s_.activity = s_.steps[i].title;
     s_.hint.clear();
 }
@@ -36,6 +40,7 @@ void Job::Done(int i, const std::string& detail) {
     s_.steps[i].state = StepState::Done;
     s_.steps[i].progress = 1.0f;
     if (!detail.empty()) s_.steps[i].detail = detail;
+    Diag("Step done: " + s_.steps[i].title + (detail.empty() ? "" : " (" + detail + ")"));
     s_.hint.clear();
 }
 
@@ -43,6 +48,7 @@ void Job::Skip(int i, const std::string& detail) {
     std::lock_guard<std::mutex> l(mu_);
     s_.steps[i].state = StepState::Skipped;
     if (!detail.empty()) s_.steps[i].detail = detail;
+    Diag("Step skipped: " + s_.steps[i].title + (detail.empty() ? "" : " (" + detail + ")"));
 }
 
 bool Job::Fail(const std::string& message) {
@@ -50,6 +56,9 @@ bool Job::Fail(const std::string& message) {
     for (auto& st : s_.steps)
         if (st.state == StepState::Running) st.state = StepState::Failed;
     s_.error = message;
+    for (auto& st : s_.steps)
+        if (st.state == StepState::Failed) Diag("Step failed: " + st.title);
+    Diag("Job failed: " + message);
     s_.log.push_back("Error: " + message);
     s_.running = false;
     s_.finished = true;
@@ -61,12 +70,14 @@ bool Job::Fail(const std::string& message) {
 void Job::Log(const std::string& line) {
     std::lock_guard<std::mutex> l(mu_);
     s_.log.push_back(line);
+    Diag("  " + line);
     if (s_.log.size() > 4000) s_.log.erase(s_.log.begin(), s_.log.begin() + 1000);
 }
 
 void Job::Hint(const std::string& text) {
     std::lock_guard<std::mutex> l(mu_);
     s_.hint = text;
+    if (!text.empty()) Diag("Shown to user: " + text);
 }
 
 void Job::SetCancellable(bool c) {
@@ -80,5 +91,6 @@ void Job::Finish(bool ok, const std::string& note) {
     s_.finished = true;
     s_.success = ok;
     s_.resultNote = note;
+    Diag(std::string("Job finished: ") + (ok ? "success" : "stopped") + (note.empty() ? "" : " (" + note + ")"));
     s_.hint.clear();
 }

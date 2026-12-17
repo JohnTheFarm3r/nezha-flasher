@@ -7,7 +7,7 @@ set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 
 set(IMGUI third_party/imgui)
 add_executable(flasher WIN32
-    src/main.cpp src/app.cpp src/ui_kit.cpp src/dialogs.cpp src/flows.cpp src/job.cpp src/device.cpp
+    src/main.cpp src/app.cpp src/ui_kit.cpp src/dialogs.cpp src/flows.cpp src/job.cpp src/device.cpp src/diag.cpp
     src/github.cpp src/http.cpp src/archive.cpp src/sha256.cpp src/proc.cpp src/settings.cpp
     src/platform_tools.cpp src/util.cpp src/app.rc
     ${IMGUI}/imgui.cpp ${IMGUI}/imgui_draw.cpp ${IMGUI}/imgui_tables.cpp ${IMGUI}/imgui_widgets.cpp

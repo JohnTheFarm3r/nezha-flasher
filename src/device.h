@@ -39,6 +39,7 @@ public:
     void Lock(bool locked);     // while locked, never switch to another phone
 private:
     std::mutex mu_;
+    std::mutex refreshMu_;      // one refresh at a time: fastboot USB access is exclusive
     std::string selected_;
     bool locked_ = false;
     PlatformTools tools_;
