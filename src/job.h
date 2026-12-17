@@ -1,0 +1,47 @@
+#pragma once
+#include <atomic>
+#include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+enum class StepState { Pending, Running, Done, Failed, Skipped };
+
+struct Step {
+    std::string title, detail;
+    StepState state = StepState::Pending;
+    float progress = -1.0f;  // 0..1, negative when unknown
+};
+
+struct JobSnapshot {
+    std::string title, activity, hint, error, resultNote;
+    std::vector<Step> steps;
+    std::vector<std::string> log;
+    bool running = false, finished = false, success = false, cancellable = true;
+};
+
+class Job {
+public:
+    explicit Job(std::string title);
+    JobSnapshot Snapshot();
+
+    int AddStep(const std::string& title, const std::string& detail = "");
+    void Begin(int step, const std::string& detail = "");
+    void Progress(int step, float p, const std::string& detail = "");
+    void Done(int step, const std::string& detail = "");
+    void Skip(int step, const std::string& detail = "");
+    bool Fail(const std::string& message);  // marks the running step failed, returns false
+    void Log(const std::string& line);
+    void Hint(const std::string& text);     // short instruction shown while waiting for the user
+    void SetCancellable(bool c);
+    void Finish(bool ok, const std::string& note = "");
+
+    std::atomic<bool> cancel{false};
+
+private:
+    std::mutex mu_;
+    JobSnapshot s_;
+};
+
+using JobPtr = std::shared_ptr<Job>;
