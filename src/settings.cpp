@@ -1,0 +1,142 @@
+#include "settings.h"
+
+#include <windows.h>
+
+#include <filesystem>
+#include <fstream>
+#include <nlohmann/json.hpp>
+#include <sstream>
+
+#include "util.h"
+
+using json = nlohmann::json;
+
+static std::wstring SettingsPath() { return AppDataDir() + L"\\settings.json"; }
+
+Settings LoadSettings() {
+    Settings s;
+    std::ifstream f(SettingsPath());
+    if (f) {
+        std::stringstream ss;
+        ss << f.rdbuf();
+        json j = json::parse(ss.str(), nullptr, false);
+        if (j.is_object()) {
+            s.checkOnStart = j.value("check_on_start", s.checkOnStart);
+            s.uiScale = j.value("ui_scale", 0);
+            s.fontScale = j.value("font_scale", 100);
+            if (s.uiScale != 0 && (s.uiScale < 75 || s.uiScale > 200)) s.uiScale = 0;
+            if (s.fontScale < 75 || s.fontScale > 150) s.fontScale = 100;
+            s.downloadDir = j.value("download_dir", "");
+            s.backupDir = j.value("backup_dir", "");
+            s.gappsSource = j.value("gapps_source", 0) == 1 ? 1 : 0;
+            s.gappsFile = j.value("gapps_file", "");
+        }
+    }
+    return s;
+}
+
+void SaveSettings(const Settings& s) {
+    json j = {{"check_on_start", s.checkOnStart},
+              {"ui_scale", s.uiScale},
+              {"font_scale", s.fontScale},
+              {"download_dir", s.downloadDir},
+              {"backup_dir", s.backupDir},
+              {"gapps_source", s.gappsSource},
+              {"gapps_file", s.gappsFile}};
+    std::ofstream(SettingsPath()) << j.dump(2);
+}
+
+std::wstring DownloadDir(const Settings& s) {
+    std::wstring d = s.downloadDir.empty() ? AppDataDir() + L"\\downloads" : Widen(s.downloadDir);
+    EnsureDir(d);
+    return d;
+}
+
+// Only folders the tool creates count, so other files in a folder the user picked are never touched.
+static bool IsDownloadFolder(const std::filesystem::directory_entry& e) {
+    if (!e.is_directory()) return false;
+    std::wstring n = e.path().filename().wstring();
+    return n == L"gapps" || n.rfind(L"rom-", 0) == 0 || n.rfind(L"firmware-", 0) == 0 || n.rfind(L"kernel-", 0) == 0;
+}
+
+uint64_t DownloadsSize(const Settings& s) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    uint64_t total = 0;
+    for (auto& e : fs::directory_iterator(DownloadDir(s), ec)) {
+        if (!IsDownloadFolder(e)) continue;
+        for (auto& f : fs::recursive_directory_iterator(e.path(), ec))
+            if (f.is_regular_file(ec)) total += f.file_size(ec);
+    }
+    return total;
+}
+
+bool ClearDownloads(const Settings& s, std::string& error) {
+    namespace fs = std::filesystem;
+    std::error_code ec;
+    bool ok = true;
+    for (auto& e : fs::directory_iterator(DownloadDir(s), ec)) {
+        if (!IsDownloadFolder(e)) continue;
+        std::error_code rc;
+        fs::remove_all(e.path(), rc);
+        if (rc) {
+            ok = false;
+            error = "Some files could not be deleted: " + Narrow(e.path().filename().wstring()) + ".";
+        }
+    }
+    return ok;
+}
+
+static std::wstring PendingPath() { return AppDataDir() + L"\\unfinished-flash.json"; }
+
+bool LoadPendingFlash(PendingFlash& out) {
+    std::ifstream f(PendingPath());
+    if (!f) return false;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    json j = json::parse(ss.str(), nullptr, false);
+    if (!j.is_object()) return false;
+    out.serial = j.value("serial", "");
+    out.what = j.value("what", "");
+    out.date = j.value("date", "");
+    return !out.serial.empty();
+}
+
+void SavePendingFlash(const PendingFlash& p) {
+    json j = {{"serial", p.serial}, {"what", p.what}, {"date", p.date}};
+    std::ofstream(PendingPath()) << j.dump(2);
+}
+
+void ClearPendingFlash() { DeleteFileW(PendingPath().c_str()); }
+
+static std::wstring KernelsPath() { return AppDataDir() + L"\\installed-kernels.json"; }
+
+static json LoadKernels() {
+    std::ifstream f(KernelsPath());
+    if (!f) return json::object();
+    std::stringstream ss;
+    ss << f.rdbuf();
+    json j = json::parse(ss.str(), nullptr, false);
+    return j.is_object() ? j : json::object();
+}
+
+bool LoadInstalledKernel(const std::string& serial, InstalledKernel& out) {
+    json j = LoadKernels();
+    if (serial.empty() || !j.contains(serial) || !j[serial].is_object()) return false;
+    const json& k = j[serial];
+    out = {serial, k.value("tag", ""), k.value("uname", ""), k.value("rom_build", "")};
+    return !out.tag.empty();
+}
+
+void SaveInstalledKernel(const InstalledKernel& k) {
+    json j = LoadKernels();
+    j[k.serial] = {{"tag", k.tag}, {"uname", k.uname}, {"rom_build", k.romBuild}};
+    std::ofstream(KernelsPath()) << j.dump(2);
+}
+
+void ForgetInstalledKernel(const std::string& serial) {
+    json j = LoadKernels();
+    if (!j.contains(serial)) return;
+    j.erase(serial);
+    std::ofstream(KernelsPath()) << j.dump(2);
+}
