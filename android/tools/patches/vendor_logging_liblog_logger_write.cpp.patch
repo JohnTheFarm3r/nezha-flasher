@@ -1,0 +1,11 @@
+--- a/vendor/logging/liblog/logger_write.cpp
++++ b/vendor/logging/liblog/logger_write.cpp
+@@ -41,6 +41,8 @@
+ #include "logger.h"
+ #include "uio.h"
+ 
++#undef __ANDROID__
++
+ #ifdef __ANDROID__
+ #include "logd_writer.h"
+ #endif

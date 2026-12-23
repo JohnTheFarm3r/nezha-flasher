@@ -1,10 +1,13 @@
 #include "github.h"
 
+#include <windows.h>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <nlohmann/json.hpp>
 
+#include "host.h"
 #include "http.h"
 #include "partitions.h"
 #include "platform_tools.h"
@@ -157,7 +160,7 @@ const std::string& AssetUrl(const Asset& a) { return a.downloadUrl.empty() ? a.a
 HttpResponse CachedApiGet(const std::string& url, const std::string& cacheName, int maxAgeSeconds = 0) {
     static std::mutex mu;
     std::lock_guard<std::mutex> lock(mu);
-    std::wstring path = AppDataDir() + L"\\" + Widen(cacheName);
+    std::filesystem::path path = AppDataDir() + SEP + Widen(cacheName);
     json cached;
     {
         std::ifstream f(path, std::ios::binary);
@@ -310,6 +313,14 @@ bool FetchLatestTool(ToolRelease& out, std::string& error) {
         std::string tag = r.value("tag_name", "");
         if (KindFromTag(tag) != ReleaseKind::Tool) continue;
         std::string version = tag.substr(1);
+        if (kMobile) {  // only a release that has the Android app is an update here
+            bool apk = false;
+            for (auto& a : r.value("assets", json::array())) {
+                std::string n = a.value("name", "");
+                apk = apk || (n.size() > 4 && n.substr(n.size() - 4) == ".apk");
+            }
+            if (!apk) continue;
+        }
         if (!out.version.empty() && !NewerVersion(version, out.version)) continue;
         out.version = version;
         out.url = r.value("html_url", "");

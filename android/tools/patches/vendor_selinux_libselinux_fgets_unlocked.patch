@@ -1,0 +1,25 @@
+--- a/vendor/selinux/libselinux/src/label_internal.h
++++ b/vendor/selinux/libselinux/src/label_internal.h
+@@ -15,7 +15,7 @@
+ #include <selinux/label.h>
+ #include "sha1.h"
+ 
+-#if defined(ANDROID) || defined(__APPLE__)
++#if defined(__ANDROID__) || defined(__APPLE__)
+ // Android and Mac do not have fgets_unlocked()
+ #define fgets_unlocked(buf, size, fp) fgets(buf, size, fp)
+ #endif
+--- a/vendor/selinux/libselinux/src/selinux_internal.h
++++ b/vendor/selinux/libselinux/src/selinux_internal.h
+@@ -6,6 +6,11 @@
+ #include <pthread.h>
+ #include <stdio.h>
+ 
++#if defined(__ANDROID__)
++// Android do not have fgets_unlocked()
++#define fgets_unlocked(buf, size, fp) fgets(buf, size, fp)
++#endif
++
+ extern int require_seusers;
+ extern size_t selinux_page_size;
+ 

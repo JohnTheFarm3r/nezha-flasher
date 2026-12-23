@@ -7,11 +7,12 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 
+#include "host.h"
 #include "util.h"
 
 using json = nlohmann::json;
 
-static std::wstring SettingsPath() { return AppDataDir() + L"\\settings.json"; }
+static std::filesystem::path SettingsPath() { return AppDataDir() + SEP L"settings.json"; }
 
 Settings LoadSettings() {
     Settings s;
@@ -47,7 +48,7 @@ void SaveSettings(const Settings& s) {
 }
 
 std::wstring DownloadDir(const Settings& s) {
-    std::wstring d = s.downloadDir.empty() ? AppDataDir() + L"\\downloads" : Widen(s.downloadDir);
+    std::wstring d = s.downloadDir.empty() ? AppDataDir() + SEP L"downloads" : Widen(s.downloadDir);
     EnsureDir(d);
     return d;
 }
@@ -87,7 +88,7 @@ bool ClearDownloads(const Settings& s, std::string& error) {
     return ok;
 }
 
-static std::wstring PendingPath() { return AppDataDir() + L"\\unfinished-flash.json"; }
+static std::filesystem::path PendingPath() { return AppDataDir() + SEP L"unfinished-flash.json"; }
 
 bool LoadPendingFlash(PendingFlash& out) {
     std::ifstream f(PendingPath());
@@ -107,9 +108,9 @@ void SavePendingFlash(const PendingFlash& p) {
     std::ofstream(PendingPath()) << j.dump(2);
 }
 
-void ClearPendingFlash() { DeleteFileW(PendingPath().c_str()); }
+void ClearPendingFlash() { DeleteFileW(PendingPath().wstring().c_str()); }
 
-static std::wstring KernelsPath() { return AppDataDir() + L"\\installed-kernels.json"; }
+static std::filesystem::path KernelsPath() { return AppDataDir() + SEP L"installed-kernels.json"; }
 
 static json LoadKernels() {
     std::ifstream f(KernelsPath());

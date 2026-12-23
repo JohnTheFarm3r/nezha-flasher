@@ -2,8 +2,10 @@
 
 #include <windows.h>
 
+#include <algorithm>
 #include <cstdio>
 
+#include "host.h"
 #include "miniz.h"
 #include "util.h"
 
@@ -111,7 +113,7 @@ bool ExtractArchive(const std::vector<std::wstring>& volumes, const std::vector<
             ok = false;
             break;
         }
-        std::wstring out = destDir + L"\\" + Widen(name);
+        std::wstring out = destDir + SEP + Widen(name);
         HANDLE f = CreateFileW(out.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (f == INVALID_HANDLE_VALUE) {
             error = "Cannot write " + name;

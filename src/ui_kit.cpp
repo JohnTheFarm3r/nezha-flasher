@@ -4,7 +4,11 @@
 
 #include <cmath>
 
+#include "host.h"
 #include "imgui_internal.h"
+#ifdef __ANDROID__
+#include "mobile.h"
+#endif
 #include "util.h"
 
 namespace ui {
@@ -17,6 +21,42 @@ bool g_styleDirty = false;
 Fonts g_fonts;
 
 // ---------- fonts ----------
+
+#ifdef __ANDROID__
+
+// Fonts from the app's assets, with the system font for glyphs they do not have.
+static ImFont* AddFont(const char* asset, float size, bool icons) {
+    ImFontAtlas* atlas = ImGui::GetIO().Fonts;
+    auto add = [&](const char* name, bool merge) -> ImFont* {
+        int bytes = 0;
+        void* data = mobile::Asset(name, bytes);
+        if (!data) return nullptr;
+        ImFontConfig cfg;
+        cfg.FontDataOwnedByAtlas = false;  // kept in memory by mobile::Asset
+        cfg.MergeMode = merge;
+        return atlas->AddFontFromMemoryTTF(data, bytes, size, &cfg);
+    };
+    ImFont* f = add(asset, false);
+    if (!f) f = atlas->AddFontDefault();
+    if (icons) add("icons.ttf", true);
+    const char* system = "/system/fonts/Roboto-Regular.ttf";
+    if (FileExists(Widen(system))) {
+        ImFontConfig cfg;
+        cfg.MergeMode = true;
+        atlas->AddFontFromFileTTF(system, size, &cfg);
+    }
+    return f;
+}
+
+void LoadFonts() {
+    ImGui::GetIO().Fonts->Clear();
+    g_fonts.regular = AddFont("Inter-Regular.ttf", 15.0f, true);
+    g_fonts.medium = AddFont("Inter-Medium.ttf", 15.0f, true);
+    g_fonts.semibold = AddFont("Inter-SemiBold.ttf", 15.0f, true);
+    g_fonts.mono = AddFont("JetBrainsMono-Regular.ttf", 13.0f, false);
+}
+
+#else
 
 static std::string FontPath(const wchar_t* name) {
     wchar_t dir[MAX_PATH];
@@ -71,6 +111,8 @@ void LoadFonts() {
     g_fonts.semibold = AddFont(103, FontPath(L"seguisb.ttf"), 15.0f, true);
     g_fonts.mono = AddFont(104, FontPath(L"consola.ttf"), 13.0f, false);
 }
+
+#endif
 
 void ApplyStyle() {
     ImGuiStyle& s = ImGui::GetStyle();
@@ -178,7 +220,8 @@ void Mono(const std::string& s, ImU32 color, float size) { TextWrapped(s, color,
 void PageHeader(const std::string& title, const std::string& subtitle) {
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(S(12), S(4)));
     Text(title, col::text, g_fonts.semibold, 22);
-    if (!subtitle.empty()) Text(subtitle, col::text2, nullptr, 13.5f);
+    if (kMobile && !subtitle.empty()) TextWrapped(subtitle, col::text2, 13.5f);
+    else if (!subtitle.empty()) Text(subtitle, col::text2, nullptr, 13.5f);
     ImGui::PopStyleVar();
     Gap(10);
 }
@@ -286,7 +329,11 @@ void Divider() {
 
 // ---------- buttons ----------
 
+// Controls are taller on a touch screen.
+static float TouchHeight(float h) { return !kMobile ? h : h <= 32 ? 36.0f : ImMax(h, 44.0f); }
+
 bool Button(const char* label, Btn kind, float width, bool enabled, float height, const char* glyph) {
+    height = TouchHeight(height);
     ImGui::PushFont(kind == Btn::Primary || kind == Btn::Danger ? g_fonts.semibold : g_fonts.medium, 13.5f);
     ImVec2 ts = ImGui::CalcTextSize(label, nullptr, true);
     float iconW = glyph ? S(24) : 0;
@@ -347,7 +394,7 @@ bool Link(const char* label, float size) {
 bool Segmented(const char* id, const std::vector<std::string>& items, int* index, float width, float height) {
     ImGui::PushID(id);
     ImGui::PushFont(g_fonts.medium, 13);
-    float pad = S(3), h = S(height);
+    float pad = S(3), h = S(kMobile ? ImMax(height, 42.0f) : height);
     std::vector<float> ws;
     float natural = 0;
     for (auto& it : items) {

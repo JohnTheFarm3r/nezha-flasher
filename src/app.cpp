@@ -14,6 +14,7 @@
 
 #include "dialogs.h"
 #include "flows.h"
+#include "host.h"
 #include "imgui.h"
 #include "imgui_internal.h"
 #include "partitions.h"
@@ -22,6 +23,9 @@
 #include "ui_kit.h"
 #include "util.h"
 #include "version.h"
+#ifdef __ANDROID__
+#include "mobile.h"
+#endif
 
 using namespace ui;
 
@@ -83,11 +87,24 @@ bool g_rail = false;  // narrow window: the sidebar shows icons only  // applied
 bool g_bData = true, g_bFirmware = true, g_bBoot = false, g_bSystem = false;
 // Dialog
 Confirm g_confirm = Confirm::None;
+bool g_closeDialog = false;  // close the open dialog on the next frame
 Confirm g_betaNext = Confirm::None;  // the confirmation that follows the beta warning
 std::string g_betaAccepted;          // tag of the beta whose warning was accepted for the open dialog
 char g_eraseBuf[16];
 Mode g_rebootTarget = Mode::None;
 std::string g_rebootTitle;
+
+const char* kLogsButton = kMobile ? "Share log" : "Open logs folder";
+
+void OpenLogs() {
+#ifdef __ANDROID__
+    mobile::ShareLog(DiagFile());
+#else
+    OpenFolder(DiagFolder());
+#endif
+}
+
+const char* kLocalTab = kMobile ? "Local files" : "From " THIS_PC;
 
 const char* kBetaWarning =
     "This is a beta release for testing. Flash it at your own risk. I take no responsibility if your device is bricked, broken or loses data. "
@@ -263,6 +280,9 @@ void StartJob(const std::string& title, Fn fn, bool retryable) {
             fn(job, ctx);
             if (!job->Snapshot().finished) job->Finish(true);
         }).detach();
+#ifdef __ANDROID__
+        mobile::JobStarted();
+#endif
     };
     g_retry = retryable ? std::function<void()>(launch) : nullptr;
     launch();
@@ -396,7 +416,21 @@ void Changelog(const Release* r, int maxLines = 0) {
     }
 }
 
+#ifdef __ANDROID__
+// The phone is on the USB port, but Android has not given the app access to it yet.
+bool UsbAccessBanner() {
+    if (!mobile::NeedsUsbAccess()) return false;
+    Banner(icon::usb, "A phone is connected. Tick Always open and tap OK when Android asks.", Tone::Warn);
+    Gap(8);
+    if (Button("Allow USB access", Btn::Primary)) mobile::AskUsbAccess();
+    return true;
+}
+#endif
+
 void PhoneHint(const DeviceInfo& d) {
+#ifdef __ANDROID__
+    if (d.mode == Mode::None && UsbAccessBanner()) return;
+#endif
     if (d.mode == Mode::None) Banner(icon::usb, "Connect the phone with a USB cable. In Android, turn on USB debugging.", Tone::Neutral);
     else if (d.mode == Mode::Unauthorized) Banner(icon::warning, "Allow USB debugging on the phone.", Tone::Warn);
 }
@@ -436,7 +470,7 @@ void PendingBanner() {
     if (!g_hasPending) return;
     Banner(icon::warning,
            "The last " + g_pending.what + " flash did not finish (started " + g_pending.date +
-               "). Do not start Android on this phone. Flash it again from the start.",
+               "). Do not start Android on " THIS_PHONE ". Flash it again from the start.",
            Tone::Danger);
     if (g_retry) {
         Gap(2);
@@ -624,6 +658,104 @@ void Sidebar(const DeviceInfo& d, bool romNew) {
     ImGui::PopStyleColor();
 }
 
+#ifdef __ANDROID__
+
+// ---------- phone layout: status on top, tabs at the bottom ----------
+
+bool BarIcon(const char* id, const char* glyph, ImVec2 center, bool active, bool enabled) {
+    float r = S(22);
+    ImGui::SetCursorScreenPos(ImVec2(center.x - r, center.y - r));
+    bool pressed = ImGui::InvisibleButton(id, ImVec2(r * 2, r * 2)) && enabled;
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (active) dl->AddRectFilled(ImVec2(center.x - S(18), center.y - S(18)), ImVec2(center.x + S(18), center.y + S(18)), col::raised, S(9));
+    IconAt(dl, center, glyph, 18, !enabled ? col::faint : active ? col::accent : col::text2);
+    return pressed;
+}
+
+// The app name with the phone's state under it. Returns the height of the bar.
+float TopBar(const DeviceInfo& d) {
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    float top = vp->Pos.y + mobile::g_safeTop, h = S(60);
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(vp->Pos, ImVec2(vp->Pos.x + vp->Size.x, top + h), col::side);
+    dl->AddLine(ImVec2(vp->Pos.x, top + h - 1), ImVec2(vp->Pos.x + vp->Size.x, top + h - 1), col::divider);
+    float mid = top + h / 2;
+    ImVec2 p(vp->Pos.x + S(16), mid - S(17));
+    dl->AddRectFilled(p, ImVec2(p.x + S(34), p.y + S(34)), col::accent, S(9));
+    IconAt(dl, ImVec2(p.x + S(17), p.y + S(17)), icon::bolt, 18, col::onAccent);
+    float x = p.x + S(46), room = vp->Pos.x + vp->Size.x - S(100) - x;
+    ImGui::PushFont(g_fonts.semibold, 15);
+    dl->AddText(ImVec2(x, TextTopFor(mid - S(9.5f))), col::text, Ellipsize("Xiaomi 17 Ultra Flasher", room).c_str());
+    ImGui::PopFont();
+    std::string state = "No phone connected";
+    ImU32 dot = col::text3;
+    if (!g_toolsReady) {
+        state = g_toolsStatus;
+        if (!g_toolsError.empty()) dot = col::danger;
+    } else if (d.mode == Mode::Unauthorized) {
+        state = "Allow USB debugging";
+        dot = col::warn;
+    } else if (d.mode != Mode::None) {
+        state = ModeName(d.mode);
+        if (!d.slot.empty()) state += "  \xc2\xb7  Slot " + Upper(d.slot);
+        if (d.unlocked == "yes") state += "  \xc2\xb7  Unlocked";
+        if (d.unlocked == "no") state += "  \xc2\xb7  Locked";
+        dot = col::accent;
+    } else if (mobile::NeedsUsbAccess()) {
+        state = "Allow USB access";
+        dot = col::warn;
+    }
+    dl->AddCircleFilled(ImVec2(x + S(4), mid + S(11)), S(3.5f), dot);
+    ImGui::PushFont(g_fonts.regular, 12.5f);
+    dl->AddText(ImVec2(x + S(14), TextTopFor(mid + S(11))), col::text2, Ellipsize(state, room - S(14)).c_str());
+    ImGui::PopFont();
+    float right = vp->Pos.x + vp->Size.x;
+    if (BarIcon("kofi", icon::heart, ImVec2(right - S(74), mid), false, true)) OpenUrl(kKofiUrl);
+    if (BarIcon("settings", icon::settings, ImVec2(right - S(30), mid), g_page == Page::Settings && !g_job, !Busy())) {
+        g_page = Page::Settings;
+        g_job.reset();
+    }
+    return mobile::g_safeTop + h;
+}
+
+void BottomTabs(ImVec2 p, ImVec2 size, bool romNew) {
+    struct Tab {
+        const char* glyph;
+        const char* label;
+        Page page;
+    } tabs[] = {{icon::home, "Overview", Page::Home},
+                {icon::download, "Install", Page::Install},
+                {icon::chip, "Firmware", Page::Firmware},
+                {icon::power, "Restart", Page::Device},
+                {icon::save, "Backup", Page::Backup}};
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    dl->AddRectFilled(p, ImVec2(p.x + size.x, p.y + size.y), col::side);
+    dl->AddLine(p, ImVec2(p.x + size.x, p.y), col::divider);
+    bool busy = Busy();
+    float w = size.x / 5, h = S(60);
+    for (int i = 0; i < 5; i++) {
+        Tab& t = tabs[i];
+        ImGui::SetCursorScreenPos(ImVec2(p.x + w * i, p.y));
+        ImGui::PushID(i);
+        if (ImGui::InvisibleButton("tab", ImVec2(w, h)) && !busy) {
+            g_page = t.page;
+            g_job.reset();
+        }
+        ImGui::PopID();
+        bool active = g_page == t.page && !g_job;
+        float cx = p.x + w * i + w / 2;
+        if (active) dl->AddRectFilled(ImVec2(cx - S(26), p.y + S(6)), ImVec2(cx + S(26), p.y + S(34)), col::accentSoft, S(14));
+        IconAt(dl, ImVec2(cx, p.y + S(20)), t.glyph, 18, busy ? col::faint : active ? col::accent : col::text2);
+        if (romNew && t.page == Page::Install && !busy) dl->AddCircleFilled(ImVec2(cx + S(12), p.y + S(12)), S(4), col::accent);
+        ImGui::PushFont(active ? g_fonts.semibold : g_fonts.medium, 11.5f);
+        std::string label = Ellipsize(t.label, w - S(4));
+        dl->AddText(ImVec2(IM_ROUND(cx - ImGui::CalcTextSize(label.c_str()).x / 2), TextTopFor(p.y + S(45))), busy ? col::faint : active ? col::text : col::text2, label.c_str());
+        ImGui::PopFont();
+    }
+}
+
+#endif
+
 // ---------- overview ----------
 
 void ConnectHero(const DeviceInfo& d) {
@@ -657,14 +789,29 @@ void ConnectHero(const DeviceInfo& d) {
         ImGui::EndGroup();
         Gap(6);
     };
+#ifdef __ANDROID__
+    step("1", "Turn on USB debugging in Android", "In Developer options on the Xiaomi 17 Ultra");
+    step("2", "Connect it to this device with a USB cable", "When Android asks, tick Always open and tap OK. It asks once for each mode.");
+    step("3", "Allow USB debugging on the Xiaomi 17 Ultra", "Tick Always allow from this computer");
+    TextWrapped("If nothing is found, this device has to control the USB connection. Android shows that choice in the USB settings while the cable is connected.",
+                col::text3, 12.5f);
+    if (d.otherModel) TextWrapped("The connected phone is not a Xiaomi 17 Ultra.", col::warn, 12.5f);
+    if (d.mode == Mode::None && mobile::NeedsUsbAccess()) {
+        Gap(8);
+        UsbAccessBanner();
+    }
+#else
     step("1", "Turn on USB debugging in Android", "In Developer options on the phone");
     step("2", "Connect the cable and allow this PC", "Tick Always allow from this computer");
+#endif
     if (d.mode == Mode::Unauthorized) Banner(icon::warning, "The phone is connected. Allow USB debugging on the phone.", Tone::Warn, left);
     if (!g_toolsReady && !g_toolsError.empty()) Banner(icon::warning, g_toolsError, Tone::Danger, left);
+#ifndef __ANDROID__
     Gap(6);
     if (Button("Get USB driver")) OpenUrl("https://developer.android.com/studio/run/win-usb");
     if (ButtonWidth("Get USB driver") + S(8) + ButtonWidth("How to install it", Btn::Ghost) <= left) ImGui::SameLine(0, S(8));
     if (Button("How to install it", Btn::Ghost)) OpenUrl("https://developer.android.com/studio/run/oem-usb");
+#endif
     ImGui::PopTextWrapPos();
     ImGui::EndGroup();
     float leftH = ImGui::GetItemRectSize().y;
@@ -781,7 +928,7 @@ void RomHero(const DeviceInfo& d, bool romNew) {
     std::string parts = std::to_string(rom->manifest.parts.size()) + (rom->manifest.parts.size() == 1 ? " file" : " parts");
     FieldGrid({{"Download", size ? FormatBytes(size) + "  \xc2\xb7  " + parts : parts},
                {"Method", "fastboot update"},
-               {"GApps", d.mode == Mode::Android && !d.gapps ? "Not on this phone" : GappsSourceName()}},
+               {"GApps", d.mode == Mode::Android && !d.gapps ? "Not on " THIS_PHONE : GappsSourceName()}},
               2);
     Gap(10);
     const char* label = hyperos ? "Set up first install" : romNew ? "Install update" : "Install";
@@ -857,6 +1004,10 @@ void PageHome(const DeviceInfo& d, bool romNew) {
         BetaCard(d);
         return;
     }
+    if (kMobile) {  // in the sidebar on a PC
+        PhoneCard(d);
+        Gap(14);
+    }
     RomHero(d, romNew);
     Gap(16);
     if (NewBeta(ReleaseKind::Rom) || NewBeta(ReleaseKind::Kernel)) {
@@ -893,7 +1044,7 @@ void PageHome(const DeviceInfo& d, bool romNew) {
         ImVec2 hp = ImGui::GetCursorScreenPos();
         float cw = AvailW();
         ImGui::SetCursorScreenPos(ImVec2(hp.x + S(20), hp.y + (headerH - S(16)) / 2));
-        Text("This phone", col::text, g_fonts.semibold, 14);
+        Text(THIS_PHONE_CAP, col::text, g_fonts.semibold, 14);
         ImGui::PushFont(g_fonts.medium, 12.5f);
         float lw = ImGui::CalcTextSize("Restart modes").x;
         ImGui::PopFont();
@@ -943,7 +1094,7 @@ void PageHome(const DeviceInfo& d, bool romNew) {
         if (LinkRow("fw", icon::chip, "Firmware", fw ? ReleaseLabel(*fw) + "  \xc2\xb7  Xiaomi stock firmware" : "No release yet", fwInstalled ? "Installed" : "",
                     Tone::Neutral, linkH / g_scale))
             g_page = Page::Firmware;
-        std::string gsub = d.mode != Mode::Android ? "Shown in Android" : d.gapps ? "Found on this phone" : "Not on this phone";
+        std::string gsub = d.mode != Mode::Android ? "Shown in Android" : d.gapps ? "Found on " THIS_PHONE : "Not on " THIS_PHONE;
         if (LinkRow("gapps", icon::package, "Google apps", gsub, d.mode == Mode::Android && d.gapps ? "Installed" : "", Tone::Neutral,
                     linkH / g_scale)) {
             g_page = Page::Install;
@@ -1007,7 +1158,7 @@ std::string ModemBadge(int m) {
     std::string u = Upper(g_hwc);
     bool known = u == "CN" || u == "GL" || u == "GLOBAL";
     if (!known || SuggestedModem() != m) return "";
-    return "Matches this phone";
+    return "Matches " THIS_PHONE;
 }
 
 // HyperOS needs a first install. LineageOS, or an OS not read yet, gets an update.
@@ -1106,7 +1257,7 @@ std::vector<std::string> FlashPlan(const DeviceInfo& d, bool first, const Releas
 
 void GappsCard(const char* id, const std::string& n, const DeviceInfo& d, bool canSkip, int mode, float width) {
     BeginCard(id, width, 18);
-    std::string right = d.mode != Mode::Android ? "" : d.gapps ? "Found on this phone" : "Not on this phone";
+    std::string right = d.mode != Mode::Android ? "" : d.gapps ? "Found on " THIS_PHONE : "Not on " THIS_PHONE;
     StepNumber(n, "Google apps", right);
     Gap(4);
     bool besideSwitch = canSkip;  // name and pill on the switch's line
@@ -1155,7 +1306,7 @@ void GappsCard(const char* id, const std::string& n, const DeviceInfo& d, bool c
     if (!GappsSourceReady()) Banner(icon::warning, "Choose your GApps ZIP in Settings, or switch back to MindTheGapps.", Tone::Warn);
     else if (canSkip && !g_gappsOn) TextWrapped("No GApps are installed by this run.", col::text2, 12.5f);
     else if (mode == 0 && d.mode == Mode::Android && d.gapps)
-        TextWrapped("GApps are on this phone. They are installed again from recovery after the flash so they keep working.", col::text2, 12.5f);
+        TextWrapped("GApps are on " THIS_PHONE ". They are installed again from recovery after the flash so they keep working.", col::text2, 12.5f);
     else if (!GappsFromFile()) TextWrapped("The latest MindTheGapps for Android 17, checked with its SHA-256, installed from recovery.", col::text2, 12.5f);
     else TextWrapped("Your ZIP is installed from recovery with ADB sideload.", col::text2, 12.5f);
     EndCard();
@@ -1186,13 +1337,13 @@ void PageInstall(const DeviceInfo& d) {
     float segW = 0;
     {
         ImGui::PushFont(g_fonts.medium, 13);
-        for (auto s : {"ROM", "Kernel", "From this PC", "GApps only"}) segW += ImGui::CalcTextSize(s).x + S(28);
+        for (auto s : {"ROM", "Kernel", kLocalTab, "GApps only"}) segW += ImGui::CalcTextSize(s).x + S(28);
         ImGui::PopFont();
         segW += S(6);
     }
     Columns c = TwoColumns();
     HeaderWithAction("Install", c.stacked ? "Pick what to flash. The plan below lists every step." : "Pick what to flash. The plan on the right lists every step.",
-                     segW, [] { Segmented("itab", {"ROM", "Kernel", "From this PC", "GApps only"}, &g_installTab); });
+                     segW, [] { Segmented("itab", {"ROM", "Kernel", kLocalTab, "GApps only"}, &g_installTab); });
     PendingBanner();
     auto roms = InstallList(ReleaseKind::Rom);
     auto kernels = InstallList(ReleaseKind::Kernel);
@@ -1293,7 +1444,7 @@ void PageInstall(const DeviceInfo& d) {
             bool match = d.romBuild == chosen->manifest.requiresRom;
             Banner(match ? icon::check : icon::warning,
                    "Needs ROM build " + chosen->manifest.requiresRom + ". " +
-                       (match ? "This phone has it." : d.romBuild.empty() ? "Start Android to check the installed ROM." : "This phone has " + d.romBuild + ". Install the matching ROM first."),
+                       (match ? THIS_PHONE_CAP " has it." : d.romBuild.empty() ? "Start Android to check the installed ROM." : THIS_PHONE_CAP " has " + d.romBuild + ". Install the matching ROM first."),
                    match ? Tone::Accent : Tone::Warn, c.left);
             Gap(14);
         }
@@ -1326,8 +1477,9 @@ void PageInstall(const DeviceInfo& d) {
         Gap(8);
         if (PathBox("pick", g_localKind == 0 ? icon::document : icon::folder, Narrow(g_localPath), g_localKind == 0 ? "Choose ZIP" : "Choose folder",
                     g_localKind == 0 ? "No ZIP chosen" : "No folder chosen")) {
-            std::wstring f = g_localKind == 0 ? PickFile(g_hwnd, L"Choose ROM package", L"ROM ZIP", L"*.zip") : PickFolder(g_hwnd, L"Choose folder with images");
-            if (!f.empty()) g_localPath = f;
+            auto set = [](const std::wstring& f) { g_localPath = f; };
+            if (g_localKind == 0) PickFile(g_hwnd, L"Choose ROM package", L"ROM ZIP", L"*.zip", set);
+            else PickFolder(g_hwnd, L"Choose folder with images", set);
         }
         if (g_localKind == 1 && !g_localPath.empty()) {
             Gap(4);
@@ -1346,7 +1498,7 @@ void PageInstall(const DeviceInfo& d) {
         Gap(14);
         Banner(icon::info,
                "The phone restarts to Lineage recovery and installs the ZIP with ADB sideload." +
-                   std::string(d.mode == Mode::Android && d.gapps ? " The GApps on this phone are replaced with this version." : ""),
+                   std::string(d.mode == Mode::Android && d.gapps ? " The GApps on " THIS_PHONE " are replaced with this version." : ""),
                Tone::Neutral, c.left);
     }
     ImGui::PopItemWidth();
@@ -1514,10 +1666,10 @@ void PageFirmware(const DeviceInfo& d) {
 // ---------- backup ----------
 
 void PageBackup(const DeviceInfo& d) {
-    PageHeader("Backup", "Copies partitions from the phone to this PC. Nothing on the phone is changed.");
+    PageHeader("Backup", "Copies partitions from the phone to " THIS_PC ". Nothing on the phone is changed.");
     if (d.mode != Mode::Android) Banner(icon::info, "With root, the backup runs in Android. Without root, the tool restarts the phone to Lineage recovery and copies from there.", Tone::Neutral);
     else if (d.suPresent) Banner(icon::check, "Root is installed. The phone will ask you to allow it.", Tone::Accent);
-    else Banner(icon::warning, "No root found on this phone. Use Lineage recovery.", Tone::Warn);
+    else Banner(icon::warning, "No root found on " THIS_PHONE ". Use Lineage recovery.", Tone::Warn);
     Gap(14);
     Columns c = TwoColumns();
     ImVec2 top = ImGui::GetCursorScreenPos();
@@ -1526,7 +1678,7 @@ void PageBackup(const DeviceInfo& d) {
     Text("What to back up", col::text, g_fonts.semibold, 14);
     Gap(8);
     Divider();
-    CheckRow("bd", &g_bData, "Device data", "persist  modemst1  modemst2  fsg  fsc", "Unique to this phone", "", 0, 4, true);
+    CheckRow("bd", &g_bData, "Device data", "persist  modemst1  modemst2  fsg  fsc", "Unique to " THIS_PHONE, "", 0, 4, true);
     CheckRow("bf", &g_bFirmware, "Firmware", std::to_string(kFirmware.size()) + " firmware partitions of the active slot", "", "", 1, 4);
     CheckRow("bb", &g_bBoot, "Boot images", "boot, init_boot, vendor_boot, dtbo, recovery, vbmeta and more", "", "", 2, 4);
     CheckRow("bs", &g_bSystem, "System partitions", "system, vendor, product, odm and more", "", "Over 10 GB", 3, 4);
@@ -1550,11 +1702,10 @@ void PageBackup(const DeviceInfo& d) {
     SectionLabel("SAVE TO");
     Gap(4);
     if (PathBox("folder", icon::folder, g_settings.backupDir, "Change", "No folder chosen")) {
-        std::wstring f = PickFolder(g_hwnd, L"Choose backup folder");
-        if (!f.empty()) {
+        PickFolder(g_hwnd, L"Choose backup folder", [](const std::wstring& f) {
             g_settings.backupDir = Narrow(f);
             SaveSettings(g_settings);
-        }
+        });
     }
     Gap(2);
     TextWrapped("A dated folder is created inside it. Free space is checked before copying.", col::text3, 12);
@@ -1686,6 +1837,8 @@ void PageDevice(const DeviceInfo& d) {
 
 // ---------- settings ----------
 
+constexpr float kRowButton = kMobile ? 36.0f : 32.0f;  // height of a button inside a settings row
+
 void PageSettings() {
     PageHeader("Settings", "Changes are saved as you make them.");
     float w = ImMin(ImGui::GetContentRegionAvail().x, S(720));
@@ -1697,6 +1850,7 @@ void PageSettings() {
     BeginCard("look", w, 18);
     {
         static const int uiSteps[] = {0, 100, 125, 150, 175, 200};
+        static const int mobileSteps[] = {80, 90, 0, 110, 120};
         static const int textSteps[] = {90, 100, 110, 120};
         auto row = [&](const char* id, const char* title, const char* sub, const std::vector<std::string>& labels, const int* steps, int count,
                        int& value) {
@@ -1741,8 +1895,10 @@ void PageSettings() {
                 g_userScaleChanged = true;
             }
         };
+        if (kMobile)
+            row("uiscale", "Interface size", "Makes everything larger or smaller", {"80%", "90%", "100%", "110%", "120%"}, mobileSteps, 5, g_settings.uiScale);
         std::string windows = "Windows (" + std::to_string((int)(ui::g_dpi * 100 + 0.5f)) + "%)";
-        row("uiscale", "Interface size", "Follows the Windows display scale. Pick a size to use it instead.",
+        if (!kMobile) row("uiscale", "Interface size", "Follows the Windows display scale. Pick a size to use it instead.",
             {windows, "100%", "125%", "150%", "175%", "200%"}, uiSteps, 6, g_settings.uiScale);
         Gap(6);
         Divider();
@@ -1756,12 +1912,12 @@ void PageSettings() {
     section("UPDATES");
     BeginCard("upd", w, 18);
     if (ToggleRow("cos", &g_settings.checkOnStart, "Check for releases when the app starts",
-                  "ROM, kernel and firmware releases from GitHub, and platform tools from Google"))
+                  kMobile ? "ROM, kernel and firmware releases from GitHub" : "ROM, kernel and firmware releases from GitHub, and platform tools from Google"))
         SaveSettings(g_settings);
-    Gap(14);
-    Divider();
-    Gap(14);
-    {
+    if (!kMobile) {  // adb and fastboot are part of the Android app
+        Gap(14);
+        Divider();
+        Gap(14);
         // Platform tools: the installed version, and an update from Google when there is a newer stable release.
         bool newer = ToolsUpdateAvailable();
         std::string sub;
@@ -1809,7 +1965,7 @@ void PageSettings() {
     BeginCard("gapps", w, 14);
     float cw = AvailW();
     std::string sm = "The latest release for Android 17, downloaded and checked with its SHA-256.";
-    std::string so = "A GApps ZIP from this PC. It is sideloaded instead of MindTheGapps on every install.";
+    std::string so = "A GApps ZIP from " THIS_PC ". It is sideloaded instead of MindTheGapps on every install.";
     if (ChoiceCard("mtg", "MindTheGapps", sm, g_settings.gappsSource == 0, cw, 0, "Recommended")) {
         g_settings.gappsSource = 0;
         SaveSettings(g_settings);
@@ -1822,11 +1978,10 @@ void PageSettings() {
     if (g_settings.gappsSource == 1) {
         Gap(8);
         if (PathBox("gfile", icon::document, g_settings.gappsFile, "Choose file", "No file chosen. Installs with GApps cannot start without it.")) {
-            std::wstring f = PickFile(g_hwnd, L"Choose GApps", L"GApps ZIP", L"*.zip");
-            if (!f.empty()) {
+            PickFile(g_hwnd, L"Choose GApps", L"GApps ZIP", L"*.zip", [](const std::wstring& f) {
                 g_settings.gappsFile = Narrow(f);
                 SaveSettings(g_settings);
-            }
+            });
         }
     }
     EndCard();
@@ -1839,7 +1994,7 @@ void PageSettings() {
         ImVec2 p = ImGui::GetCursorScreenPos();
         float rw = AvailW();
         float openW = ImMax(S(70), ButtonWidth("Open", Btn::Ghost)), changeW = ImMax(S(82), ButtonWidth("Change"));
-        float btnW = openW + S(8) + changeW;
+        float btnW = kMobile ? changeW : openW + S(8) + changeW;
         bool below = rw - S(36) - btnW - S(10) < S(200);  // buttons under the path when it would get too narrow
         ImGui::SetCursorScreenPos(ImVec2(p.x + S(18), p.y + S(14)));
         ImGui::BeginGroup();
@@ -1851,11 +2006,13 @@ void PageSettings() {
         ImGui::PopStyleVar();
         ImGui::EndGroup();
         float th = ImGui::GetItemRectSize().y;
-        float rowH = below ? th + S(28) + S(10) + S(32) : th + S(28);
+        float rowH = below ? th + S(28) + S(10) + S(kRowButton) : th + S(28);
         if (below) ImGui::SetCursorScreenPos(ImVec2(p.x + S(18), p.y + S(14) + th + S(10)));
-        else ImGui::SetCursorScreenPos(ImVec2(p.x + rw - S(18) - btnW, p.y + (rowH - S(32)) / 2));
-        if (Button("Open", Btn::Ghost, openW, true, 32)) OpenFolder(path);
-        ImGui::SameLine(0, S(8));
+        else ImGui::SetCursorScreenPos(ImVec2(p.x + rw - S(18) - btnW, p.y + (rowH - S(kRowButton)) / 2));
+        if (!kMobile) {
+            if (Button("Open", Btn::Ghost, openW, true, 32)) OpenFolder(path);
+            ImGui::SameLine(0, S(8));
+        }
         if (Button("Change", Btn::Secondary, changeW, true, 32)) change();
         if (!last) ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y + rowH), ImVec2(p.x + rw, p.y + rowH), col::divider);
         ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + rowH));
@@ -1863,11 +2020,10 @@ void PageSettings() {
         ImGui::PopID();
     };
     folderRow("dl", "Downloads", DownloadDir(g_settings), false, [] {
-        std::wstring f = PickFolder(g_hwnd, L"Choose download folder");
-        if (!f.empty()) {
+        PickFolder(g_hwnd, L"Choose download folder", [](const std::wstring& f) {
             g_settings.downloadDir = Narrow(f);
             SaveSettings(g_settings);
-        }
+        });
     });
     {
         // Downloaded releases, kept so the next install does not download them again.
@@ -1891,9 +2047,9 @@ void PageSettings() {
         ImGui::PopStyleVar();
         ImGui::EndGroup();
         float th = ImGui::GetItemRectSize().y;
-        float rowH = below ? th + S(28) + S(10) + S(32) : th + S(28);
+        float rowH = below ? th + S(28) + S(10) + S(kRowButton) : th + S(28);
         if (below) ImGui::SetCursorScreenPos(ImVec2(p.x + S(18), p.y + S(14) + th + S(10)));
-        else ImGui::SetCursorScreenPos(ImVec2(p.x + rw - S(18) - bw, p.y + (rowH - S(32)) / 2));
+        else ImGui::SetCursorScreenPos(ImVec2(p.x + rw - S(18) - bw, p.y + (rowH - S(kRowButton)) / 2));
         if (Button("Clear downloads", Btn::Secondary, bw, g_downloadsSize > 0, 32)) g_confirm = Confirm::ClearDownloads;
         ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x, p.y + rowH), ImVec2(p.x + rw, p.y + rowH), col::divider);
         ImGui::SetCursorScreenPos(ImVec2(p.x, p.y + rowH));
@@ -1901,11 +2057,10 @@ void PageSettings() {
         ImGui::PopID();
     }
     folderRow("bk", "Backups", g_settings.backupDir.empty() ? std::wstring(L"Not chosen yet") : Widen(g_settings.backupDir), true, [] {
-        std::wstring f = PickFolder(g_hwnd, L"Choose backup folder");
-        if (!f.empty()) {
+        PickFolder(g_hwnd, L"Choose backup folder", [](const std::wstring& f) {
             g_settings.backupDir = Narrow(f);
             SaveSettings(g_settings);
-        }
+        });
     });
     EndCard();
     Gap(18);
@@ -1914,7 +2069,7 @@ void PageSettings() {
     BeginCard("diag", w, 18);
     ImVec2 p = ImGui::GetCursorScreenPos();
     float rw = AvailW();
-    float logsW = ImMax(S(146), ButtonWidth("Open logs folder"));
+    float logsW = ImMax(S(146), ButtonWidth(kLogsButton));
     bool below = rw - logsW - S(14) < S(200);
     ImGui::BeginGroup();
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, S(3)));
@@ -1931,10 +2086,10 @@ void PageSettings() {
     ImVec2 after = ImGui::GetCursorScreenPos();
     if (below) {
         Gap(6);
-        if (Button("Open logs folder", Btn::Secondary, logsW, true, 32)) OpenFolder(DiagFolder());
+        if (Button(kLogsButton, Btn::Secondary, logsW, true, 32)) OpenLogs();
     } else {
         ImGui::SetCursorScreenPos(ImVec2(p.x + rw - logsW, p.y + S(4)));
-        if (Button("Open logs folder", Btn::Secondary, logsW, true, 32)) OpenFolder(DiagFolder());
+        if (Button(kLogsButton, Btn::Secondary, logsW, true, 32)) OpenLogs();
         ImGui::SetCursorScreenPos(after);
         ImGui::Dummy(ImVec2(0, 0));
     }
@@ -1947,7 +2102,7 @@ void PageSettings() {
                       {"Made by", "JohnTheFarm3r"},
                       {"Source code", "github.com/JohnTheFarm3r/nezha-flasher"},
                       {"Support", "ko-fi.com/johnthefarmer"},
-                      {"Platform tools", g_toolsReady ? g_tools.version + ", signed by Google" : g_toolsStatus},
+                      {kMobile ? "adb and fastboot" : "Platform tools", !g_toolsReady ? g_toolsStatus : kMobile ? g_tools.version : g_tools.version + ", signed by Google"},
                       {"License", "GPL-3.0"}},
                      1, {"App version"}, 44, {"Source code", "Support"});
     if (link == 2) OpenUrl("https://github.com/JohnTheFarm3r/nezha-flasher");
@@ -1991,7 +2146,7 @@ void JobView() {
     JobSnapshot s = g_job->Snapshot();
     float actionW = ImMax(S(110), ImMax(ButtonWidth("Cancelling"), ButtonWidth("Close")));
     bool closed = false;
-    HeaderWithAction(s.title, s.running ? "Keep the phone connected." : s.success ? "Done." : "Stopped.", actionW, [&] {
+    HeaderWithAction(s.title, s.running ? (kMobile ? "Keep the phone connected and this app open." : "Keep the phone connected.") : s.success ? "Done." : "Stopped.", actionW, [&] {
         if (s.running) {
             if (Button(g_job->cancel ? "Cancelling" : "Cancel", Btn::Secondary, actionW, s.cancellable && !g_job->cancel, 36)) {
                 g_job->cancel = true;
@@ -2051,7 +2206,8 @@ void JobView() {
             if (Button("Stop", Btn::Secondary)) g_job->Answer(false);
         } else if (!s.cancellable && !(s.hintReplug && !s.hint.empty())) {
             Gap(4);
-            Banner(icon::usb, "The phone is being written. Do not unplug it.", Tone::Warn);
+            Banner(icon::usb, kMobile ? "The phone is being written. Do not unplug it, close this app or turn off the screen. It could be left unable to start (soft bricked)."
+                                      : "The phone is being written. Do not unplug it.", Tone::Warn);
         }
         EndCard();
     } else {
@@ -2085,9 +2241,9 @@ void JobView() {
             bool retried = false;
             if (g_retry) {
                 if (Button("Retry from the start", Btn::Primary)) retried = true;
-                if (ImGui::GetItemRectMax().x + S(8) + ButtonWidth("Open logs folder") <= ImGui::GetCursorScreenPos().x + AvailW()) ImGui::SameLine(0, S(8));
+                if (ImGui::GetItemRectMax().x + S(8) + ButtonWidth(kLogsButton) <= ImGui::GetCursorScreenPos().x + AvailW()) ImGui::SameLine(0, S(8));
             }
-            if (Button("Open logs folder")) OpenFolder(DiagFolder());
+            if (Button(kLogsButton)) OpenLogs();
             if (retried) g_retry();
         }
         ImGui::PopTextWrapPos();
@@ -2144,6 +2300,7 @@ void JobView() {
     SectionLabel("LOG");
     float copyW = ImMax(S(92), ButtonWidth("Copy log"));
     ImGui::SetCursorScreenPos(ImVec2(lt.x + right - S(14) - copyW, lt.y + S(8)));
+    if (kMobile) ImGui::SetCursorScreenPos(ImVec2(lt.x + right - S(8) - copyW, lt.y + S(4)));
     if (Button("Copy log", Btn::Secondary, copyW, true, 28)) {
         std::string all;
         for (auto& l : s.log) all += l + "\n";
@@ -2196,7 +2353,8 @@ void DialogHeader(const char* glyph, const std::string& title, const std::string
     ImGui::BeginGroup();
     ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, S(2)));
     Text(title, col::text, g_fonts.semibold, 17);
-    Text(sub, col::text3, nullptr, 12.5f);
+    if (kMobile) TextWrapped(sub, col::text3, 12.5f);
+    else Text(sub, col::text3, nullptr, 12.5f);
     ImGui::PopStyleVar();
     ImGui::EndGroup();
     ImGui::SetCursorScreenPos(ImVec2(p.x, ImMax(p.y + t, ImGui::GetItemRectMax().y)));
@@ -2260,6 +2418,7 @@ bool EraseInput(const char* id) {
     ImGui::PushStyleColor(ImGuiCol_Border, typed ? col::danger : col::border);
     ImGui::PushFont(g_fonts.mono, 14);
     ImGui::InputText(id, g_eraseBuf, sizeof(g_eraseBuf), ImGuiInputTextFlags_CharsUppercase);
+    if (kMobile && ImGui::IsItemActive()) ImGui::SetScrollHereY(1.0f);  // stays in view above the keyboard
     ImGui::PopFont();
     ImGui::PopStyleColor();
     ImGui::PopStyleVar(2);
@@ -2341,10 +2500,15 @@ void ConfirmDialog(const DeviceInfo& d) {
     }
     if (!ImGui::IsPopupOpen("confirm")) ImGui::OpenPopup("confirm");
     ImGuiViewport* vp = ImGui::GetMainViewport();
-    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x / 2, vp->Pos.y + vp->Size.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    float areaTop = vp->Pos.y, areaH = vp->Size.y;
+#ifdef __ANDROID__
+    areaTop += mobile::g_safeTop;
+    areaH -= mobile::g_safeTop + ImMax(mobile::g_safeBottom, mobile::g_keyboard);
+#endif
+    ImGui::SetNextWindowPos(ImVec2(vp->Pos.x + vp->Size.x / 2, areaTop + areaH / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     float dw = ImMin(S(g_confirm == Confirm::Reboot ? 400.0f : g_confirm == Confirm::Changelog ? 560.0f : 460.0f), vp->Size.x - S(32));
     ImGui::SetNextWindowSize(ImVec2(dw, 0));
-    ImGui::SetNextWindowSizeConstraints(ImVec2(dw, 0), ImVec2(dw, vp->Size.y - S(32)));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(dw, 0), ImVec2(dw, areaH - S(32)));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(24), S(22)));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, S(16));
     ImGui::PushStyleVar(ImGuiStyleVar_WindowBorderSize, 1);
@@ -2356,13 +2520,27 @@ void ConfirmDialog(const DeviceInfo& d) {
             g_betaAccepted.clear();
             ImGui::CloseCurrentPopup();
         };
+#ifdef __ANDROID__
+        if (g_closeDialog) {  // Android's back gesture
+            g_closeDialog = false;
+            close();
+            ImGui::EndPopup();
+            ImGui::PopStyleColor(2);
+            ImGui::PopStyleVar(3);
+            return;
+        }
+#endif
         if (g_confirm == Confirm::ToolUpdate) {
             DialogHeader(icon::download, "Flasher update available", "Version " + g_toolUpdate.version + ", you have " + kAppVersion, false);
             Gap(16);
             TextWrapped("Download the new version before you go on. It may contain fixes or changes the flasher needs to work correctly.",
                         col::text2, 13.5f);
             int r = DialogButtons("Close flasher", "Open release page", Btn::Primary, true);
+#ifdef __ANDROID__
+            if (r == 1) mobile::Quit();
+#else
             if (r == 1) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+#endif
             if (r == 2) OpenUrl(g_toolUpdate.url.c_str());
         } else if (g_confirm == Confirm::StopJob) {
             JobSnapshot s = g_job->Snapshot();
@@ -2379,7 +2557,9 @@ void ConfirmDialog(const DeviceInfo& d) {
                 Diag("User stopped the job and closed the flasher: " + s.title);
                 g_closeConfirmed = true;
                 close();
+#ifndef __ANDROID__  // only a window asks this
                 PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
+#endif
             }
         } else if (g_confirm == Confirm::Changelog) {
             const Release& r = g_logRelease;
@@ -2387,7 +2567,7 @@ void ConfirmDialog(const DeviceInfo& d) {
             Gap(16);
             DialogDivider();
             // The notes scroll inside the dialog; the header and the button stay in place.
-            float maxH = ImMax(S(160), vp->Size.y - S(32) - S(230));
+            float maxH = ImMax(S(160), areaH - S(32) - S(230));
             ImGui::SetNextWindowSizeConstraints(ImVec2(0, 0), ImVec2(FLT_MAX, maxH));
             ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, S(12)));
             ImGui::PushStyleColor(ImGuiCol_ChildBg, 0);
@@ -2413,7 +2593,7 @@ void ConfirmDialog(const DeviceInfo& d) {
                 g_confirm = g_betaNext;
             }
         } else if (g_confirm == Confirm::ClearDownloads) {
-            DialogHeader(icon::erase, "Clear downloads?", FormatBytes(g_downloadsSize) + " on this PC", true);
+            DialogHeader(icon::erase, "Clear downloads?", FormatBytes(g_downloadsSize) + " on " THIS_PC, true);
             Gap(16);
             TextWrapped("Deletes the downloaded ROM, firmware, kernel and GApps files. The next install downloads them again.", col::text2, 13.5f);
             int r = DialogButtons("Cancel", "Clear downloads", Btn::Danger, true);
@@ -2628,7 +2808,7 @@ void ConfirmDialog(const DeviceInfo& d) {
                     tm lt;
                     localtime_s(&lt, &t);
                     strftime(stamp, sizeof(stamp), "%Y-%m-%d-%H%M", &lt);
-                    o.folder = Widen(g_settings.backupDir) + L"\\Xiaomi17Ultra-backup-" + Widen(stamp);
+                    o.folder = Widen(g_settings.backupDir) + SEP L"Xiaomi17Ultra-backup-" + Widen(stamp);
                     StartJob("Backup", [o](JobPtr j, Context c) { RunBackup(j, c, o); }, false);
                 }
             }
@@ -2637,6 +2817,27 @@ void ConfirmDialog(const DeviceInfo& d) {
     }
     ImGui::PopStyleColor(2);
     ImGui::PopStyleVar(3);
+}
+
+std::atomic<time_t> g_toolCheckedAt{0};
+
+// At every start, whatever the check-on-start setting says. Stays quiet when offline or up to date.
+void CheckToolUpdate() {
+    g_toolCheckedAt = time(nullptr);
+    std::thread([] {
+        ToolRelease t;
+        std::string err;
+        if (!FetchLatestTool(t, err)) {
+            Diag("Flasher update check failed: " + err);
+            g_toolCheckedAt = 0;  // try again when the app is opened next
+            return;
+        }
+        Diag("Flasher update check: newest release is " + (t.version.empty() ? std::string("none") : t.version));
+        if (!NewerVersion(t.version, kAppVersion)) return;
+        if (t.url.empty()) t.url = std::string("https://github.com/") + kReleaseRepo + "/releases";
+        std::lock_guard<std::mutex> l(g_mu);
+        g_toolUpdate = t;
+    }).detach();
 }
 
 }  // namespace
@@ -2648,20 +2849,7 @@ void Init(HWND__* hwnd) {
     g_settings = LoadSettings();
     g_hasPending = LoadPendingFlash(g_pending);
     if (g_hasPending) Diag("Unfinished flash recorded: " + g_pending.what + " on " + g_pending.serial + ", started " + g_pending.date);
-    // Once per start, whatever the check-on-start setting says. Stays quiet when offline or up to date.
-    std::thread([] {
-        ToolRelease t;
-        std::string err;
-        if (!FetchLatestTool(t, err)) {
-            Diag("Flasher update check failed: " + err);
-            return;
-        }
-        Diag("Flasher update check: newest release is " + (t.version.empty() ? std::string("none") : t.version));
-        if (!NewerVersion(t.version, kAppVersion)) return;
-        if (t.url.empty()) t.url = std::string("https://github.com/") + kReleaseRepo + "/releases";
-        std::lock_guard<std::mutex> l(g_mu);
-        g_toolUpdate = t;
-    }).detach();
+    CheckToolUpdate();
     if (g_settings.checkOnStart) FetchReleases(false);
     g_pollThread = std::thread([] {
         static std::atomic<bool> noCancel{false};
@@ -2674,8 +2862,8 @@ void Init(HWND__* hwnd) {
             g_tools = t;
             g_monitor.SetTools(t);
             g_toolsReady = true;
-            Diag("Platform tools " + t.version + " ready, signed by Google");
-            if (g_settings.checkOnStart) CheckToolsUpdate(false);
+            Diag("Platform tools " + t.version + (kMobile ? " ready" : " ready, signed by Google"));
+            if (g_settings.checkOnStart && !kMobile) CheckToolsUpdate(false);
         } else {
             std::lock_guard<std::mutex> l(g_mu);
             g_toolsError = err;
@@ -2708,6 +2896,18 @@ void Frame() {
     ImGui::SetNextWindowSize(vp->Size);
     ImGui::Begin("root", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
                                       ImGuiWindowFlags_NoBringToFrontOnFocus);
+#ifdef __ANDROID__
+    float barH = TopBar(d);
+    float tabsH = S(60) + mobile::g_safeBottom;
+    ImGui::SetCursorScreenPos(ImVec2(vp->Pos.x, vp->Pos.y + barH));
+    static Page lastPage = Page::Home;
+    static Job* lastJob = nullptr;
+    if (g_page != lastPage || g_job.get() != lastJob) ImGui::SetNextWindowScroll(ImVec2(0, 0));
+    lastPage = g_page;
+    lastJob = g_job.get();
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(S(16), S(16)));
+    ImGui::BeginChild("main", ImVec2(0, vp->Size.y - barH - tabsH), ImGuiChildFlags_AlwaysUseWindowPadding);
+#else
     // Narrow window: icon sidebar and less padding around the page.
     g_rail = vp->Size.x < S(940);
     bool tight = vp->Size.x < S(760);
@@ -2715,6 +2915,7 @@ void Frame() {
     ImGui::SameLine(0, 0);
     ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, tight ? ImVec2(S(20), S(20)) : ImVec2(S(36), S(28)));
     ImGui::BeginChild("main", ImVec2(0, 0), ImGuiChildFlags_AlwaysUseWindowPadding);
+#endif
     if (g_job) {
         JobView();
     } else {
@@ -2733,6 +2934,9 @@ void Frame() {
     ConfirmDialog(d);
     ImGui::EndChild();
     ImGui::PopStyleVar();
+#ifdef __ANDROID__
+    BottomTabs(ImVec2(vp->Pos.x, vp->Pos.y + vp->Size.y - tabsH), ImVec2(vp->Size.x, tabsH), romNew);
+#endif
     ImGui::End();
     if (g_userScaleChanged) {
         g_userScaleChanged = false;
@@ -2752,6 +2956,45 @@ void Shutdown() {
     }
     if (g_pollThread.joinable()) g_pollThread.join();
 }
+
+#ifdef __ANDROID__
+bool Back() {
+    std::lock_guard<std::mutex> l(g_mu);
+    if (g_confirm != Confirm::None) {
+        if (g_confirm != Confirm::ToolUpdate) g_closeDialog = true;
+        return true;
+    }
+    if (Busy()) return false;
+    if (g_job) {
+        g_job.reset();
+        g_hasPending = LoadPendingFlash(g_pending);
+        return true;
+    }
+    if (g_page == Page::Home) return false;
+    g_page = Page::Home;
+    return true;
+}
+
+bool Status(std::string& title, std::string& step, float& progress) {
+    std::lock_guard<std::mutex> l(g_mu);
+    if (!g_job) return false;
+    JobSnapshot s = g_job->Snapshot();
+    title = s.title;
+    step = !s.prompt.empty() ? s.prompt : s.activity;
+    progress = -1;
+    for (auto& st : s.steps)
+        if (st.state == StepState::Running) progress = st.progress;
+    if (!s.running) step = s.success ? "Finished" : s.error;
+    return s.running;
+}
+
+// Android keeps the app in memory for days, so a start alone would rarely check for updates.
+void Resumed() {
+    if (time(nullptr) - g_toolCheckedAt > 60 * 60) CheckToolUpdate();
+}
+
+bool Animating() { return Busy() || (g_page == Page::Home && g_fetching); }
+#endif
 
 bool Busy() { return g_job && g_job->Snapshot().running; }
 

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Xiaomi 17 Ultra Flasher</string>
+    <string name="channel">Progress</string>
+    <string name="allow_files">Allow access to all files, then go back</string>
+    <string name="files_refused">Without access to files, fastboot and adb cannot open the picked file</string>
+    <string name="folder_not_usable">This folder cannot be used. Pick one on this phone.</string>
+    <string name="no_picker">This phone has no file picker</string>
+    <string name="copying">Copying the file into the app</string>
+    <string name="copy_failed">Could not copy the file</string>
+    <string name="keep_open">Do not close the app or turn off the screen</string>
+    <string name="goes_on">Still running. Do not close the app or turn off the screen.</string>
+</resources>

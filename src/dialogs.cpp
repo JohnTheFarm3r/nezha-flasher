@@ -31,11 +31,15 @@ static std::wstring Run(HWND owner, const wchar_t* title, bool folder, const wch
     return result;
 }
 
-std::wstring PickFile(HWND__* owner, const wchar_t* title, const wchar_t* filterName, const wchar_t* pattern) {
-    return Run((HWND)owner, title, false, filterName, pattern);
+void PickFile(HWND__* owner, const wchar_t* title, const wchar_t* filterName, const wchar_t* pattern, Picked picked) {
+    std::wstring f = Run((HWND)owner, title, false, filterName, pattern);
+    if (!f.empty()) picked(f);
 }
 
-std::wstring PickFolder(HWND__* owner, const wchar_t* title) { return Run((HWND)owner, title, true, nullptr, nullptr); }
+void PickFolder(HWND__* owner, const wchar_t* title, Picked picked) {
+    std::wstring f = Run((HWND)owner, title, true, nullptr, nullptr);
+    if (!f.empty()) picked(f);
+}
 
 void OpenUrl(const char* url) { ShellExecuteA(nullptr, "open", url, nullptr, nullptr, SW_SHOWNORMAL); }
 

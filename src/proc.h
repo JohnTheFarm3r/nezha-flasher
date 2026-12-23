@@ -17,5 +17,7 @@ ProcessResult RunProcess(const std::wstring& exe, const std::vector<std::string>
                          const std::wstring& stdoutFile = L"",
                          const std::function<void(uint64_t)>& onBytes = nullptr);
 
+#ifndef __ANDROID__
 // Ends all running programs and starts no new ones. Used when the user closes the flasher during a job.
 void StopProcesses();
+#endif
