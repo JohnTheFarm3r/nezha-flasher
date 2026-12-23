@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
@@ -13,6 +14,7 @@
 #include <thread>
 
 #include "archive.h"
+#include "host.h"
 #include "http.h"
 #include "partitions.h"
 #include "proc.h"
@@ -61,9 +63,19 @@ bool WaitMode(JobPtr& job, Context& ctx, std::set<Mode> modes, int seconds, Devi
     return false;
 }
 
+#ifdef __ANDROID__
+// Every mode is a new USB device to Android, which asks for access to it again.
+const char* kNotDetected = " Allow USB access if this device asks for it. If it does not ask, unplug the cable and plug it in again. Then check again.";
+const char* kWaitFastbootd =
+    "Waiting for the phone in fastbootd. Allow USB access if this device asks for it. If it does not ask, unplug the cable and plug it in again. "
+    "Flashing goes on once the phone shows up.";
+#else
 // Windows sometimes misses the phone after it restarts into another mode, even with the driver installed.
 const char* kNotDetected =
     " If Windows does not list the phone, install or fix its driver. If the driver is installed, unplug the cable and plug it in again. Then check again.";
+const char* kWaitFastbootd =
+    "Waiting for the phone in fastbootd. If Windows does not list it, install or fix its driver. If the driver is installed, unplug the cable and plug it in again. Flashing goes on once the phone shows up.";
+#endif
 
 // Waits like WaitMode. If the phone does not show up in time, the job pauses so the user can fix the driver or the
 // cable and check again, or stop. resend repeats the restart command when the phone is found in another mode.
@@ -73,7 +85,12 @@ bool WaitModeOrAsk(JobPtr& job, Context& ctx, std::set<Mode> modes, int seconds,
         job->Hint("");
         return true;
     };
-    if (WaitMode(job, ctx, modes, seconds, d)) return found();
+    const int early = 25;
+    if (WaitMode(job, ctx, modes, std::min(seconds, early), d)) return found();
+    if (kMobile && d.mode == Mode::None && seconds > early && !job->cancel)
+        job->Hint(std::string("The phone does not show up over USB yet. If its screen already shows ") + ModeName(*modes.begin()) +
+                  ", unplug the cable and plug it in again.", true);
+    if (WaitMode(job, ctx, modes, seconds - early, d)) return found();
     while (job->AskRetry(problem + kNotDetected)) {
         job->Log("Looking for the phone again");
         d = Current(ctx);
@@ -207,14 +224,14 @@ bool BootloaderChecks(JobPtr& job, Context& ctx, DeviceInfo& d) {
 }
 
 bool DownloadParts(JobPtr& job, Context& ctx, const Release& rel, int step, std::vector<std::wstring>& files) {
-    std::wstring dir = DownloadDir(ctx.settings) + L"\\" + Widen(rel.tag);
+    std::wstring dir = DownloadDir(ctx.settings) + SEP + Widen(rel.tag);
     EnsureDir(dir);
     uint64_t total = 0, before = 0;
     for (auto& p : rel.manifest.parts) total += p.size;
     job->Begin(step);
     for (size_t i = 0; i < rel.manifest.parts.size(); i++) {
         auto& part = rel.manifest.parts[i];
-        std::wstring path = dir + L"\\" + Widen(part.name);
+        std::wstring path = dir + SEP + Widen(part.name);
         files.push_back(path);
         std::string label = "Part " + std::to_string(i + 1) + " of " + std::to_string(rel.manifest.parts.size());
         if (FileSize(path) == part.size) {
@@ -273,15 +290,15 @@ bool GetGapps(JobPtr& job, Context& ctx, GappsChoice choice, const std::wstring&
     if (choice == GappsChoice::File) {
         if (!FileExists(file)) return job->Fail("The selected GApps file was not found.");
         out = file;
-        job->Done(step, Narrow(file.substr(file.find_last_of(L"\\/") + 1)));
+        job->Done(step, Narrow(file.substr(file.find_last_of(SEP L"/") + 1)));
         return true;
     }
     GappsPackage g;
     std::string err;
     if (!FetchLatestGapps(g, err)) return job->Fail(err);
-    std::wstring dir = DownloadDir(ctx.settings) + L"\\gapps";
+    std::wstring dir = DownloadDir(ctx.settings) + SEP L"gapps";
     EnsureDir(dir);
-    out = dir + L"\\" + Widen(g.name);
+    out = dir + SEP + Widen(g.name);
     if (FileSize(out) != g.size || Sha256File(out) != g.sha256) {
         if (!HttpDownload(g.url, out,
                           [&](uint64_t d, uint64_t t) { job->Progress(step, t ? (float)d / t : -1.0f, g.name); },
@@ -322,7 +339,7 @@ bool SideloadGapps(JobPtr& job, Context& ctx, DeviceInfo& d, const std::wstring&
             return job->Fail("Recovery did not enter ADB sideload.");
     }
     job->Hint("If the phone asks to install anyway, tap Yes on the phone.");
-    std::string name = Narrow(gapps.substr(gapps.find_last_of(L"\\/") + 1));
+    std::string name = Narrow(gapps.substr(gapps.find_last_of(SEP L"/") + 1));
     job->Log("adb sideload " + name);
     auto r = RunProcess(ctx.tools.adb, {"-s", d.serial, "sideload", Narrow(gapps)},
                         [&](const std::string& line) {
@@ -388,7 +405,7 @@ std::vector<std::string> LocalImages(const std::wstring& folder) {
     std::vector<std::string> out;
     for (auto* list : {&kBootStage, &kLogical})
         for (auto& p : *list)
-            if (FileExists(folder + L"\\" + Widen(p) + L".img")) out.push_back(p);
+            if (FileExists(folder + SEP + Widen(p) + L".img")) out.push_back(p);
     return out;
 }
 
@@ -400,8 +417,8 @@ static bool PrepareRom(JobPtr job, Context& ctx, const RomOptions& opt, int sDow
     if (remote) {
         const Release& rel = *opt.release;
         std::vector<std::wstring> parts;
-        std::wstring dir = DownloadDir(ctx.settings) + L"\\" + Widen(rel.tag);
-        zip = dir + L"\\" + Widen(rel.manifest.package.name);
+        std::wstring dir = DownloadDir(ctx.settings) + SEP + Widen(rel.tag);
+        zip = dir + SEP + Widen(rel.manifest.package.name);
         bool haveZip = FileSize(zip) == rel.manifest.package.size;
         if (haveZip) {
             job->Skip(sDown, "Already downloaded");
@@ -465,7 +482,7 @@ static bool FlashRom(JobPtr job, Context& ctx, DeviceInfo& d, const std::wstring
                 return;
             }
             if (StartsWith(line, "< waiting for")) {
-                if (atHandoff) job->Hint("Waiting for the phone in fastbootd. If Windows does not list it, install or fix its driver. If the driver is installed, unplug the cable and plug it in again. Flashing goes on once the phone shows up.", true);
+                if (atHandoff) job->Hint(kWaitFastbootd, true);
                 return;
             }
             if (line.find("OKAY") != std::string::npos) {
@@ -590,7 +607,7 @@ void RunImageFlash(JobPtr job, Context ctx, ImageOptions opt) {
         if (!rel.manifest.requiresRom.empty() && d.romBuild != rel.manifest.requiresRom)
             return (void)job->Fail("This kernel needs the ROM build " + rel.manifest.requiresRom +
                                    ". Install that ROM first.");
-        folder = DownloadDir(ctx.settings) + L"\\" + Widen(rel.tag) + L"\\images";
+        folder = DownloadDir(ctx.settings) + SEP + Widen(rel.tag) + SEP L"images";
         EnsureDir(folder);
         std::vector<std::string> names;
         for (auto& im : rel.manifest.images) names.push_back(im.file);
@@ -610,7 +627,7 @@ void RunImageFlash(JobPtr job, Context ctx, ImageOptions opt) {
                                 job->cancel, err))
                 return (void)job->Fail(err);
             for (auto& im : rel.manifest.images) {
-                std::wstring p = folder + L"\\" + Widen(im.file);
+                std::wstring p = folder + SEP + Widen(im.file);
                 if (FileSize(p) != im.size || Sha256File(p) != im.sha256)
                     return (void)job->Fail(im.file + " does not match the package list.");
             }
@@ -642,7 +659,7 @@ void RunImageFlash(JobPtr job, Context ctx, ImageOptions opt) {
         job->Begin(step);
         for (size_t i = 0; i < list.size(); i++) {
             job->Progress(step, (float)i / list.size(), list[i]);
-            if (!FlashOne(job, ctx, d, list[i], folder + L"\\" + Widen(fileFor[list[i]])))
+            if (!FlashOne(job, ctx, d, list[i], folder + SEP + Widen(fileFor[list[i]])))
                 return job->Fail("Flashing " + list[i] + " failed. The phone was not started. Keep it connected and retry from the start.");
         }
         job->Done(step, std::to_string(list.size()) + " images");
@@ -702,11 +719,11 @@ static bool ImagesReady(JobPtr& job, const Release& rel, const std::vector<std::
             }
     if (list.empty() || list.size() != names.size()) return false;
     for (auto* im : list)
-        if (FileSize(folder + L"\\" + Widen(im->file)) != im->size) return false;
+        if (FileSize(folder + SEP + Widen(im->file)) != im->size) return false;
     job->Begin(step);
     uint64_t before = 0;
     for (auto* im : list) {
-        std::string h = Sha256File(folder + L"\\" + Widen(im->file), [&](uint64_t d) {
+        std::string h = Sha256File(folder + SEP + Widen(im->file), [&](uint64_t d) {
             job->Progress(step, total ? (float)(before + d) / total : -1, "Checking " + im->file);
         }, &job->cancel);
         if (job->cancel || h != im->sha256) return false;
@@ -731,7 +748,7 @@ static bool PrepareFirmware(JobPtr job, Context& ctx, const Release& rel, const 
             }
         }
     }
-    folder = DownloadDir(ctx.settings) + L"\\" + Widen(rel.tag) + L"\\images";
+    folder = DownloadDir(ctx.settings) + SEP + Widen(rel.tag) + SEP L"images";
     EnsureDir(folder);
     if (ImagesReady(job, rel, names, folder, sUnpack)) {
         job->Skip(sDown, "Already downloaded");
@@ -753,7 +770,7 @@ static bool PrepareFirmware(JobPtr job, Context& ctx, const Release& rel, const 
         bool used = false;
         for (auto& n : names) used = used || n == im.file;
         if (!used) continue;
-        std::wstring p = folder + L"\\" + Widen(im.file);
+        std::wstring p = folder + SEP + Widen(im.file);
         if (FileSize(p) != im.size || Sha256File(p) != im.sha256)
             return job->Fail(im.file + " does not match the package list.");
     }
@@ -767,7 +784,7 @@ static bool FlashFirmwarePlan(JobPtr job, Context& ctx, DeviceInfo& d, const std
     job->Begin(sFlash);
     for (size_t i = 0; i < plan.size(); i++) {
         job->Progress(sFlash, (float)i / plan.size(), plan[i].target);
-        if (!FlashOne(job, ctx, d, plan[i].target, folder + L"\\" + Widen(plan[i].file)))
+        if (!FlashOne(job, ctx, d, plan[i].target, folder + SEP + Widen(plan[i].file)))
             return job->Fail("Flashing " + plan[i].target + " failed. Do not restart the phone. Keep it connected and retry from the start.");
     }
     job->Done(sFlash, std::to_string(plan.size()) + " images");
@@ -936,13 +953,13 @@ void RunBackup(JobPtr job, Context ctx, BackupOptions opt) {
     GetDiskFreeSpaceExW(opt.folder.c_str(), &freeBytes, nullptr, nullptr);
     if (freeBytes.QuadPart < total + (512ull << 20))
         return (void)job->Fail("Not enough free space. Needed " + FormatBytes(total) + ".");
-    for (auto& m : missing) job->Log("Not present on this phone: " + m);
+    for (auto& m : missing) job->Log("Not present on " THIS_PHONE ": " + m);
     job->Done(sList, std::to_string(present.size()) + " partitions, " + FormatBytes(total));
 
     job->Begin(sCopy);
     uint64_t before = 0;
     for (auto& p : present) {
-        std::wstring out = opt.folder + L"\\" + Widen(p.name) + L".img";
+        std::wstring out = opt.folder + SEP + Widen(p.name) + L".img";
         std::string cmd = "dd if=" + p.path + " bs=4194304 2>/dev/null";
         if (root) cmd = "su -c '" + cmd + "'";
         job->Log("Copying " + p.name);
@@ -955,12 +972,12 @@ void RunBackup(JobPtr job, Context ctx, BackupOptions opt) {
     job->Done(sCopy, FormatBytes(total));
 
     job->Begin(sCheck);
-    std::ofstream sums(opt.folder + L"\\SHA256SUMS.txt");
+    std::ofstream sums(std::filesystem::path(opt.folder + SEP L"SHA256SUMS.txt"));
     for (size_t i = 0; i < present.size(); i++) {
         auto& p = present[i];
         job->Progress(sCheck, (float)i / present.size(), p.name);
         std::string remote = Trim(shell("sha256sum " + p.path)).substr(0, 64);
-        std::string local = Sha256File(opt.folder + L"\\" + Widen(p.name) + L".img");
+        std::string local = Sha256File(opt.folder + SEP + Widen(p.name) + L".img");
         if (remote != local) return (void)job->Fail("The copy of " + p.name + " does not match the phone.");
         sums << local << "  " << p.name << ".img\n";
     }
@@ -981,7 +998,7 @@ void RunReboot(JobPtr job, Context ctx, Mode target) {
     if (!RequirePhone(job, ctx, d)) return;
     PendingFlash pending;
     if (target == Mode::Android && LoadPendingFlash(pending) && pending.serial == d.serial)
-        return (void)job->Fail("The last " + pending.what + " flash on this phone did not finish. Retry it before starting Android.");
+        return (void)job->Fail("The last " + pending.what + " flash on " THIS_PHONE " did not finish. Retry it before starting Android.");
     job->Begin(s);
     if (target == Mode::Sideload && d.mode == Mode::Sideload) {  // recovery has no restart into sideload from sideload
         job->Done(s, std::string("Already in ") + ModeName(target));
@@ -1022,7 +1039,7 @@ void RunGappsOnly(JobPtr job, Context ctx, GappsOptions opt) {
     if (!RequirePhone(job, ctx, d)) return;
     PendingFlash pending;
     if (LoadPendingFlash(pending) && pending.serial == d.serial)
-        return (void)job->Fail("The last " + pending.what + " flash on this phone did not finish. Retry it first.");
+        return (void)job->Fail("The last " + pending.what + " flash on " THIS_PHONE " did not finish. Retry it first.");
     std::wstring gapps;
     if (!GetGapps(job, ctx, opt.gapps, opt.gappsFile, sGapps, gapps)) return;
     job->SetCancellable(false);

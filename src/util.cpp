@@ -1,12 +1,15 @@
 #include "util.h"
 
 #include <windows.h>
+#ifndef __ANDROID__
 #include <shlobj.h>
+#endif
 
 #include <algorithm>
 #include <cstdio>
 #include <ctime>
 
+#ifndef __ANDROID__  // see platform_android.cpp
 std::wstring Widen(const std::string& s) {
     if (s.empty()) return {};
     int n = MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0);
@@ -22,6 +25,7 @@ std::string Narrow(const std::wstring& w) {
     WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), n, nullptr, nullptr);
     return s;
 }
+#endif
 
 std::string Trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n");
@@ -71,6 +75,7 @@ std::string FormatDuration(double s) {
     return buf;
 }
 
+#ifndef __ANDROID__
 std::wstring AppDataDir() {
     PWSTR p = nullptr;
     std::wstring dir;
@@ -105,6 +110,7 @@ uint64_t FileSize(const std::wstring& path) {
     if (!GetFileAttributesExW(path.c_str(), GetFileExInfoStandard, &d)) return 0;
     return ((uint64_t)d.nFileSizeHigh << 32) | d.nFileSizeLow;
 }
+#endif
 
 std::string TodayIso() {
     time_t t = time(nullptr);

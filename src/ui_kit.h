@@ -12,7 +12,11 @@ extern float g_userScale;  // interface size from Settings, 0 follows Windows
 extern float g_fontScale;  // text size from Settings
 extern bool g_styleDirty;  // set when a scale changed; the style is rebuilt before the next frame
 inline float S(float v) { return v * g_scale; }
+#ifdef __ANDROID__
+inline void UpdateScale() { g_scale = g_userScale > 0 ? g_dpi * g_userScale : g_dpi; }  // relative to the screen density
+#else
 inline void UpdateScale() { g_scale = g_userScale > 0 ? g_userScale : g_dpi; }
+#endif
 
 namespace col {
 inline const ImU32 bg = IM_COL32(0x0a, 0x0b, 0x0d, 255);         // window

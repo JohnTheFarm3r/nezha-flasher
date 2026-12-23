@@ -1,0 +1,11 @@
+Android only runs programs that are installed as native libraries, so the file system tools fastboot calls have lib*.so names.
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -28,1 +28,1 @@
+-set(ANDROID_MKE2FS_NAME "mke2fs.android")
++set(ANDROID_MKE2FS_NAME "libmke2fs.so")
+--- a/vendor/core/fastboot/fs.cpp
++++ b/vendor/core/fastboot/fs.cpp
+@@ -184,1 +184,1 @@
+-    const std::string mkf2fs_path = exec_dir + "/make_f2fs";
++    const std::string mkf2fs_path = exec_dir + "/libmake_f2fs.so";
