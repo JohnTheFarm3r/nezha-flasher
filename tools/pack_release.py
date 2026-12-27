@@ -2,6 +2,7 @@
 """Builds the release files the flasher downloads: split volumes or one ZIP, plus manifest.json.
 
   rom       --zip <fastboot update zip> --version 2026-12-16 --build 20261216
+            a later build of the same date: --build 20261216-V2, then -V3, as in ro.lineage.version
   kernel    --images <folder> --version 2026-12-17 --build <uname -r> [--requires-rom 20261216]
   firmware  --images <folder with firmware/*.img> --global-modem <modemfirmware.img> --version OS4.0.4.0 --anti 1
 """
@@ -10,6 +11,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import struct
 import sys
 import zipfile
@@ -33,6 +35,8 @@ FIRMWARE = {
     "vm-bootsys": 33018052, "qtvm_dtbo": 5242880, "pvmfw": 1048576, "countrycode": 1048576,
 }
 GLOBAL_MODEM_SIZE = 177156096
+# A ROM build: its date, and -V2, -V3 ... for a later build of the same date. The flasher compares both.
+ROM_BUILD = re.compile(r"\d{8}(-V([2-9]|[1-9]\d+))?")
 
 
 def sha256(path):
@@ -104,6 +108,17 @@ def check_fastboot_info(zip_path):
             sys.exit("fastboot-info.txt line not accepted by the flasher: " + raw)
 
 
+def build_in_name(zip_path):
+    """The ROM build a package name like lineage-24.0-20261216-UNOFFICIAL-V2-nezha-update.zip says, or None."""
+    words = os.path.basename(zip_path).split("-")
+    dates = [i for i, w in enumerate(words) if re.fullmatch(r"\d{8}", w)]
+    if not dates:
+        return None
+    later = [w for w in words[dates[0] + 1:] if re.fullmatch(r"[Vv]\d+", w)]
+    v = int(later[0][1:]) if later else 1
+    return words[dates[0]] + ("-V%d" % v if v > 1 else "")
+
+
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("type", choices=["rom", "kernel", "firmware"])
@@ -116,12 +131,19 @@ def main():
     p.add_argument("--anti", type=int, default=-1)
     p.add_argument("--out", required=True)
     a = p.parse_args()
+    if a.type == "rom" and not ROM_BUILD.fullmatch(a.build):
+        sys.exit("--build must be the build in ro.lineage.version: YYYYMMDD, or YYYYMMDD-V2, -V3 ... for a later build of that date")
+    if a.requires_rom and not ROM_BUILD.fullmatch(a.requires_rom):
+        sys.exit("--requires-rom must be a ROM build: YYYYMMDD, or YYYYMMDD-V2, -V3 ...")
     os.makedirs(a.out, exist_ok=True)
     manifest = {"type": a.type, "device": "nezha", "version": a.version, "build": a.build}
 
     if a.type == "rom":
         if not a.zip:
             sys.exit("--zip is required")
+        named = build_in_name(a.zip)
+        if named and named != a.build:
+            sys.exit("--build %s does not match the package name, which says %s" % (a.build, named))
         check_fastboot_info(a.zip)
         manifest["package"] = describe(a.zip)
         parts = split(a.zip, a.out)

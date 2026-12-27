@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <cstdio>
+#include <cstdlib>
 #include <ctime>
 
 std::wstring Widen(const std::string& s) {
@@ -113,4 +114,45 @@ std::string TodayIso() {
     char buf[16];
     strftime(buf, sizeof(buf), "%Y-%m-%d", &lt);
     return buf;
+}
+
+std::string UtcNow() {
+    time_t t = time(nullptr);
+    char buf[32];
+    strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", gmtime(&t));
+    return buf;
+}
+
+// The date at the start of s, and the V of the first word like V2 among the words after it.
+static std::string DatedBuild(const std::string& s) {
+    std::string date = s.substr(0, 8);
+    if (date.size() != 8 || date.find_first_not_of("0123456789") != std::string::npos) return {};
+    int v = 1;
+    std::string word;
+    for (size_t i = 8; i <= s.size() && v < 2; i++) {
+        if (i < s.size() && s[i] != '-') {
+            word += s[i];
+            continue;
+        }
+        bool number = word.size() > 1 && word.size() < 5 && word.find_first_not_of("0123456789", 1) == std::string::npos;
+        if (number && (word[0] == 'V' || word[0] == 'v')) v = atoi(word.c_str() + 1);
+        word.clear();
+    }
+    return v < 2 ? date : date + "-V" + std::to_string(v);
+}
+
+std::string RomBuildOf(const std::string& lineageVersion) {
+    auto dash = lineageVersion.find('-');
+    return dash == std::string::npos ? std::string() : DatedBuild(lineageVersion.substr(dash + 1));
+}
+
+std::string NormalBuild(const std::string& build) {
+    std::string b = DatedBuild(build);
+    return b.empty() ? build : b;
+}
+
+bool NewerBuild(const std::string& a, const std::string& b) {
+    auto v = [](const std::string& s) { return s.size() > 10 && s.compare(8, 2, "-V") == 0 ? atoi(s.c_str() + 10) : 1; };
+    std::string da = a.substr(0, 8), db = b.substr(0, 8);
+    return da != db ? da > db : v(a) > v(b);
 }

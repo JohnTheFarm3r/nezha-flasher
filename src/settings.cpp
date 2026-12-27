@@ -7,6 +7,8 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 
+#include "archive.h"
+#include "partitions.h"
 #include "util.h"
 
 using json = nlohmann::json;
@@ -30,6 +32,8 @@ Settings LoadSettings() {
             s.backupDir = j.value("backup_dir", "");
             s.gappsSource = j.value("gapps_source", 0) == 1 ? 1 : 0;
             s.gappsFile = j.value("gapps_file", "");
+            s.expert = j.value("expert", false);
+            s.extraZip = j.value("extra_zip", "");
         }
     }
     return s;
@@ -42,7 +46,9 @@ void SaveSettings(const Settings& s) {
               {"download_dir", s.downloadDir},
               {"backup_dir", s.backupDir},
               {"gapps_source", s.gappsSource},
-              {"gapps_file", s.gappsFile}};
+              {"gapps_file", s.gappsFile},
+              {"expert", s.expert},
+              {"extra_zip", s.extraZip}};
     std::ofstream(SettingsPath()) << j.dump(2);
 }
 
@@ -139,4 +145,72 @@ void ForgetInstalledKernel(const std::string& serial) {
     if (!j.contains(serial)) return;
     j.erase(serial);
     std::ofstream(KernelsPath()) << j.dump(2);
+}
+
+static std::filesystem::path NoticePath() { return std::filesystem::path(AppDataDir()) / L"update-notice.json"; }
+
+NoticeState LoadNoticeState() {
+    NoticeState n;
+    std::ifstream f(NoticePath());
+    if (!f) return n;
+    std::stringstream ss;
+    ss << f.rdbuf();
+    json j = json::parse(ss.str(), nullptr, false);
+    if (!j.is_object()) return n;
+    n.since = j.value("since", "");
+    n.serial = j.value("serial", "");
+    n.romBuild = j.value("rom_build", "");
+    n.kernel = j.value("kernel", "");
+    for (auto& t : j.value("shown", json::array()))
+        if (t.is_string()) n.shown.push_back(t.get<std::string>());
+    return n;
+}
+
+void SaveNoticeState(const NoticeState& n) {
+    json j = {{"since", n.since}, {"serial", n.serial}, {"rom_build", n.romBuild}, {"kernel", n.kernel}, {"shown", n.shown}};
+    std::ofstream(NoticePath()) << j.dump(2);
+}
+
+static std::filesystem::path ExtraZipDir() { return std::filesystem::path(AppDataDir()) / L"extra-zip"; }
+
+std::wstring ExtraZipPath(const Settings& s) {
+    return s.extraZip.empty() ? std::wstring() : (ExtraZipDir() / Widen(s.extraZip)).wstring();
+}
+
+bool StoreExtraZip(const std::wstring& source, std::string& name, std::string& error) {
+    namespace fs = std::filesystem;
+    std::vector<std::string> entries;
+    if (!ListArchive(source, entries, error)) {
+        error = "This file is not a ZIP.";
+        return false;
+    }
+    // What recovery runs from a ZIP: its own installer, or an A/B update payload.
+    const char* installer = "META-INF/com/google/android/update-binary";
+    if (!Contains(entries, installer) && !Contains(entries, "payload.bin")) {
+        error = std::string("Recovery cannot install this ZIP. It has no ") + installer + ".";
+        return false;
+    }
+    fs::path from(source), dir = ExtraZipDir(), to = dir / from.filename(), tmp = dir / L"import.tmp";
+    std::error_code ec;
+    fs::create_directories(dir, ec);
+    if (!fs::equivalent(from, to, ec)) {  // not the kept copy itself
+        fs::copy_file(from, tmp, fs::copy_options::overwrite_existing, ec);
+        if (!ec) fs::rename(tmp, to, ec);
+        if (ec) {
+            fs::remove(tmp, ec);
+            error = "The ZIP could not be copied.";
+            return false;
+        }
+    }
+    for (auto& e : fs::directory_iterator(dir, ec)) {
+        std::error_code rc;
+        if (e.path().filename() != to.filename()) fs::remove(e.path(), rc);
+    }
+    name = Narrow(to.filename().wstring());
+    return true;
+}
+
+void DeleteExtraZip() {
+    std::error_code ec;
+    std::filesystem::remove_all(ExtraZipDir(), ec);
 }

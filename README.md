@@ -17,9 +17,11 @@ Both versions have the same pages and flashing steps.
 - First install from HyperOS: flashes firmware with the Chinese or Global modem, then the ROM, and erases data
 - Kernel updates and flashing images or ROM packages from the PC or phone the tool runs on
 - GApps: the latest MindTheGapps or your own ZIP, sideloaded from recovery after flashing
+- Expert settings: an additional ZIP of your choice, such as a root method or a mod, sideloaded after GApps
 - Backups of device data, firmware, boot images and system partitions with root or Lineage recovery
 - Restart to system, recovery, bootloader, fastbootd or sideload
-- Checks for new releases when the app starts, and tells you when there is a newer flasher
+- Checks for new releases when the app starts and shows a notice for a new ROM or kernel, once per release, also without a phone connected
+- Tells you when there is a newer flasher
 - Beta ROMs and kernels are listed apart from the stable releases and need two confirmations
 - Asks before it closes during a flash (Windows), or goes on in the background (Android)
 - Android: adb and fastboot are part of the app
@@ -34,7 +36,7 @@ Use at your own risk, just like when flashing mods, custom ROMs or kernels. I do
 
 ### Windows
 
-**[Download LOS-Xiaomi17Ultra-Flasher-1.1.3.exe](https://github.com/JohnTheFarm3r/nezha-flasher/releases/download/v1.1.3/LOS-Xiaomi17Ultra-Flasher-1.1.3.exe)** (version 1.1.3)
+**[Download LOS-Xiaomi17Ultra-Flasher-1.1.4.exe](https://github.com/JohnTheFarm3r/nezha-flasher/releases/download/v1.1.4/LOS-Xiaomi17Ultra-Flasher-1.1.4.exe)** (version 1.1.4)
 
 No installer: run the exe. Android platform tools are downloaded from Google on first start.
 
@@ -42,7 +44,7 @@ On first start, Windows Defender SmartScreen may show "Windows protected your PC
 
 ### Android
 
-**[Download LOS-Xiaomi17Ultra-Flasher-1.1.3.apk](https://github.com/JohnTheFarm3r/nezha-flasher/releases/download/v1.1.3/LOS-Xiaomi17Ultra-Flasher-1.1.3.apk)** (version 1.1.3)
+**[Download LOS-Xiaomi17Ultra-Flasher-1.1.4.apk](https://github.com/JohnTheFarm3r/nezha-flasher/releases/download/v1.1.4/LOS-Xiaomi17Ultra-Flasher-1.1.4.apk)** (version 1.1.4)
 
 Open the APK on the phone and allow your browser or file manager to install apps when Android asks. The source is on the [`android` branch](https://github.com/JohnTheFarm3r/nezha-flasher/tree/android).
 

@@ -158,6 +158,7 @@ void DeviceMonitor::Refresh() {
             kept.otherModel = next.otherModel;
             kept.serials = next.serials;
             info_ = kept;
+            polled_ = true;
             return;
         }
     }
@@ -192,8 +193,7 @@ void DeviceMonitor::Refresh() {
         std::string display = ToLower(v[8]);
         if (!next.romVersion.empty() || display.find("lineage") != std::string::npos) next.os = "lineage";
         else if (!v[7].empty() || next.mode == Mode::Android) next.os = "hyperos";
-        auto dash = next.romVersion.find('-');
-        if (dash != std::string::npos) next.romBuild = next.romVersion.substr(dash + 1, 8);
+        next.romBuild = RomBuildOf(next.romVersion);
         if (next.mode == Mode::Android) {
             std::string lvl = AdbShell(t, next.serial, "dumpsys battery | grep -m1 level");
             auto c = lvl.find(':');
@@ -217,4 +217,5 @@ void DeviceMonitor::Refresh() {
     std::lock_guard<std::mutex> l(mu_);
     info_ = next;
     detailsFor_ = key;
+    polled_ = true;
 }

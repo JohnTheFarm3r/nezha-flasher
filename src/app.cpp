@@ -29,7 +29,7 @@ namespace app {
 namespace {
 
 enum class Page { Home, Install, Firmware, Backup, Device, Settings };
-enum class Confirm { None, ToolUpdate, StopJob, Changelog, BetaWarning, ClearDownloads, Reboot, EraseData, StartGapps, StartFirst, StartRom, StartKernel, StartLocal, StartFirmware, StartBackup };
+enum class Confirm { None, ToolUpdate, UpdateNotice, StopJob, Changelog, BetaWarning, ClearDownloads, Reboot, EraseData, StartGapps, StartFirst, StartRom, StartKernel, StartLocal, StartFirmware, StartBackup };
 
 HWND g_hwnd = nullptr;
 Page g_page = Page::Home;
@@ -88,6 +88,15 @@ std::string g_betaAccepted;          // tag of the beta whose warning was accept
 char g_eraseBuf[16];
 Mode g_rebootTarget = Mode::None;
 std::string g_rebootTitle;
+// Update notice
+NoticeState g_notice;                   // what earlier starts showed and read from the phone, kept on disk
+int g_releaseRound = 0;                 // counts the release lists received
+std::string g_noticeKey;                // the release list and phone the notice was last worked out for
+std::vector<std::string> g_noticeTags;  // the releases the open notice names
+// Expert settings
+bool g_extraOn = true;                  // sideload the additional ZIP with this run
+std::atomic<bool> g_importing{false};
+std::string g_importError;
 
 const char* kBetaWarning =
     "This is a beta release for testing. Flash it at your own risk. I take no responsibility if your device is bricked, broken or loses data. "
@@ -140,7 +149,7 @@ bool KernelInstalled(const Release& r, const DeviceInfo& d) {
 bool KernelUpdate(const Release& r, const DeviceInfo& d) {
     std::string date = r.manifest.version;  // 2026-12-18
     date.erase(std::remove(date.begin(), date.end(), '-'), date.end());
-    return !KernelInstalled(r, d) && !d.kernel.empty() && r.manifest.build != d.kernel && date >= d.romBuild &&
+    return !KernelInstalled(r, d) && !d.kernel.empty() && r.manifest.build != d.kernel && date >= d.romBuild.substr(0, 8) &&
            (r.manifest.requiresRom.empty() || r.manifest.requiresRom == d.romBuild);
 }
 
@@ -175,7 +184,10 @@ void FetchReleases(bool force) {
         std::string err;
         bool ok = ::FetchReleases(rel, err, force ? 0 : 600);
         std::lock_guard<std::mutex> l(g_mu);
-        if (ok) g_releases = std::move(rel);
+        if (ok) {
+            g_releases = std::move(rel);
+            g_releaseRound++;
+        }
         g_fetchError = ok ? "" : err;
         if (ok) {
             std::string list;
@@ -279,6 +291,7 @@ std::string Upper(std::string s) {
 
 // The hardware variant from ro.boot.hwc, set at the factory. Not something the ROM decides.
 // The installed ROM by name: "LineageOS 24.0  ·  2026-12-16" from "24.0-20261216-UNOFFICIAL-nezha", or "HyperOS OS3.0...".
+// A later build of the same date ends in V2, V3 and so on.
 std::string RomName(const DeviceInfo& d) {
     if (d.os == "hyperos") return d.hyperosVersion.empty() ? "HyperOS" : "HyperOS " + d.hyperosVersion;
     if (d.os != "lineage") return "";
@@ -286,9 +299,10 @@ std::string RomName(const DeviceInfo& d) {
     std::string version = d.romVersion.substr(0, dash);
     if (version.empty()) return "LineageOS";
     std::string name = "LineageOS " + version;
-    std::string date = dash == std::string::npos ? "" : d.romVersion.substr(dash + 1, 8);
-    if (date.size() == 8 && date.find_first_not_of("0123456789") == std::string::npos)
-        name += "  \xc2\xb7  " + date.substr(0, 4) + "-" + date.substr(4, 2) + "-" + date.substr(6, 2);
+    std::string build = RomBuildOf(d.romVersion);  // 20261216, or 20261216-V2 for a later build of that date
+    if (build.empty()) return name;
+    name += "  \xc2\xb7  " + build.substr(0, 4) + "-" + build.substr(4, 2) + "-" + build.substr(6, 2);
+    if (build.size() > 9) name += " " + build.substr(9);
     return name;
 }
 
@@ -313,6 +327,26 @@ std::string GappsSourceName() {
 bool GappsSourceReady() { return !GappsFromFile() || !g_settings.gappsFile.empty(); }
 
 GappsChoice CurrentGapps(bool on) { return !on ? GappsChoice::None : GappsFromFile() ? GappsChoice::File : GappsChoice::Latest; }
+
+// The additional ZIP of the expert settings is part of this run. Every install can have it, GApps alone cannot.
+bool ExtraZipUsed() { return g_settings.expert && !g_settings.extraZip.empty() && g_extraOn && g_installTab != 3; }
+
+// Copies the chosen ZIP into the tool's own folder, on a worker thread: a large file would freeze the window.
+void ImportExtraZip(const std::wstring& source) {
+    if (source.empty() || g_importing.exchange(true)) return;
+    std::thread([source] {
+        std::string name, err;
+        bool ok = StoreExtraZip(source, name, err);
+        std::lock_guard<std::mutex> l(g_mu);
+        if (ok) {
+            g_settings.extraZip = name;
+            SaveSettings(g_settings);
+        }
+        Diag(ok ? "Additional ZIP imported: " + name : "Additional ZIP not imported: " + err);
+        g_importError = ok ? "" : err;
+        g_importing = false;
+    }).detach();
+}
 
 // Main and side column of a page. In a narrow window the side column goes below the main one.
 struct Columns {
@@ -829,7 +863,7 @@ void BetaCard(const DeviceInfo& d) {
         if (!r) continue;
         bool rom = r->kind == ReleaseKind::Rom;
         bool installed = rom ? !d.romBuild.empty() && r->manifest.build == d.romBuild : KernelInstalled(*r, d);
-        bool update = rom ? !d.romBuild.empty() && r->manifest.build > d.romBuild : KernelUpdate(*r, d);
+        bool update = rom ? !d.romBuild.empty() && NewerBuild(r->manifest.build, d.romBuild) : KernelUpdate(*r, d);
         if (LinkRow(rom ? "brom" : "bker", rom ? icon::download : icon::layers, rom ? "Beta ROM" : "Beta kernel",
                     ReleaseLabel(*r) + "  \xc2\xb7  " + r->published, installed ? "Installed" : update ? "Beta update" : "",
                     installed ? Tone::Neutral : Tone::Warn))
@@ -1044,6 +1078,7 @@ std::vector<std::string> FlashPlan(const DeviceInfo& d, bool first, const Releas
     std::string checks = "Restarts to the bootloader and checks the model, unlock state and slot";
     auto tail = [&]() {
         if (gapps) plan.push_back("Restarts to recovery and installs GApps");
+        if (ExtraZipUsed()) plan.push_back(std::string(gapps ? "Restarts recovery" : "Restarts to recovery") + " and installs " + g_settings.extraZip);
         plan.push_back("Starts Android");
     };
     if (g_installTab == 3) {
@@ -1393,6 +1428,18 @@ void PageInstall(const DeviceInfo& d) {
             }
         }
     }
+    if (g_settings.expert && !g_settings.extraZip.empty() && g_installTab != 3 && !plan.empty()) {
+        if (romLike) {
+            Gap(10);
+        } else if (first) {
+            Gap(8);
+        } else {
+            Gap(4);
+            Divider();
+            Gap(4);
+        }
+        ToggleRow("extra", &g_extraOn, "Additional ZIP", g_settings.extraZip);
+    }
     bool rootLost = g_installTab == 0 ? !first : g_installTab == 1 && g_kernelSel < (int)kernels.size() && ReplacesBootImages(*kernels[g_kernelSel]);
     if (rootLost && d.suPresent) {
         Gap(4);
@@ -1405,7 +1452,7 @@ void PageInstall(const DeviceInfo& d) {
         Gap(8);
     }
     bool gappsUsed = g_installTab == 3 || (g_installTab != 1 && g_gappsOn);
-    bool canStart = g_toolsReady && PhoneReady(d) && !(gappsUsed && !GappsSourceReady());
+    bool canStart = g_toolsReady && PhoneReady(d) && !(gappsUsed && !GappsSourceReady()) && !g_importing;
     if (g_installTab < 2) canStart = canStart && chosen && chosen->manifest.valid;
     if (first) canStart = canStart && firstFw && firstFw->manifest.valid;
     else if (g_installTab == 2) canStart = canStart && !g_localPath.empty() && (g_localKind == 0 || !LocalImages(g_localPath).empty());
@@ -1910,6 +1957,42 @@ void PageSettings() {
     EndCard();
     Gap(18);
 
+    section("EXPERT");
+    BeginCard("expert", w, 18);
+    if (ToggleRow("expert", &g_settings.expert, "Expert settings", "")) SaveSettings(g_settings);
+    if (g_settings.expert) {
+        bool has = !g_settings.extraZip.empty();
+        Gap(14);
+        Divider();
+        Gap(14);
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, S(3)));
+        Text("Additional ZIP", col::text, g_fonts.medium, 13.5f);
+        TextWrapped("A ZIP that recovery can install, such as a root method or a mod. It is sideloaded after GApps, before Android starts. "
+                    "The flasher keeps its own copy.",
+                    col::text3, 12.5f);
+        ImGui::PopStyleVar();
+        Gap(8);
+        if (PathBox("xzip", icon::package, g_importing ? "Importing" : g_settings.extraZip, has ? "Replace" : "Import ZIP", "No ZIP imported", false) &&
+            !g_importing)
+            ImportExtraZip(PickFile(g_hwnd, L"Choose a ZIP", L"ZIP or APK", L"*.zip;*.apk"));
+        if (!g_importError.empty()) {
+            Gap(6);
+            TextWrapped(g_importError, col::warn, 12.5f);
+        }
+        if (has && !g_importing) {
+            Gap(8);
+            if (Button("Remove", Btn::Secondary, ImMax(S(96), ButtonWidth("Remove")), true, 32)) {
+                DeleteExtraZip();
+                g_settings.extraZip.clear();
+                g_importError.clear();
+                SaveSettings(g_settings);
+                Diag("Additional ZIP removed");
+            }
+        }
+    }
+    EndCard();
+    Gap(18);
+
     section("DIAGNOSTICS");
     BeginCard("diag", w, 18);
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -2044,11 +2127,24 @@ void JobView() {
         }
         if (!s.prompt.empty()) {
             Gap(4);
-            Banner(icon::usb, s.prompt, Tone::Warn);
+            Banner(s.choices.empty() ? icon::usb : icon::warning, s.prompt, Tone::Warn);
             Gap(6);
-            if (Button("Check again", Btn::Primary)) g_job->Answer(true);
-            ImGui::SameLine(0, S(8));
-            if (Button("Stop", Btn::Secondary)) g_job->Answer(false);
+            if (s.choices.empty()) {
+                if (Button("Check again", Btn::Primary)) g_job->Answer(true);
+                ImGui::SameLine(0, S(8));
+                if (Button("Stop", Btn::Secondary)) g_job->Answer(false);
+            } else {
+                // Side by side while they fit, else one under the other.
+                float avail = AvailW(), used = 0;
+                for (size_t i = 0; i < s.choices.size(); i++) {
+                    Btn kind = i == 0 ? Btn::Primary : Btn::Secondary;
+                    float bw = ButtonWidth(s.choices[i].c_str(), kind);
+                    bool beside = i > 0 && used + S(8) + bw <= avail;
+                    if (beside) ImGui::SameLine(0, S(8));
+                    used = beside ? used + S(8) + bw : bw;
+                    if (Button(s.choices[i].c_str(), kind, bw)) g_job->Choose((int)i);
+                }
+            }
         } else if (!s.cancellable && !(s.hintReplug && !s.hint.empty())) {
             Gap(4);
             Banner(icon::usb, "The phone is being written. Do not unplug it.", Tone::Warn);
@@ -2170,6 +2266,95 @@ void JobView() {
     ImGui::Dummy(ImVec2(total, 0));
 }
 
+// ---------- update notice ----------
+
+// True when the release's files are complete in the downloads folder.
+bool Downloaded(const Release& r) {
+    std::wstring dir = DownloadDir(g_settings) + L"\\" + Widen(r.tag) + L"\\";
+    auto& m = r.manifest;
+    if (m.package.size && FileSize(dir + Widen(m.package.name)) == m.package.size) return true;
+    bool parts = !m.parts.empty(), images = !m.images.empty();
+    for (auto& p : m.parts) parts = parts && FileSize(dir + Widen(p.name)) == p.size;
+    for (auto& im : m.images) images = images && FileSize(dir + L"images\\" + Widen(im.file)) == im.size;
+    return parts || images;
+}
+
+// Keeps the LineageOS build and kernel read from the phone, for the times it is not connected or cannot tell.
+void RememberPhone(const DeviceInfo& d) {
+    if (d.serial.empty()) return;
+    if (d.os == "lineage" && !d.romBuild.empty()) {
+        if (d.serial == g_notice.serial && d.romBuild == g_notice.romBuild && d.kernel == g_notice.kernel) return;
+        g_notice.serial = d.serial;
+        g_notice.romBuild = d.romBuild;
+        g_notice.kernel = d.kernel;
+    } else if (d.os == "hyperos" && d.serial == g_notice.serial) {
+        g_notice.serial.clear();
+        g_notice.romBuild.clear();
+        g_notice.kernel.clear();
+    } else {
+        return;
+    }
+    SaveNoticeState(g_notice);
+}
+
+// The releases the notice names: the newest stable ROM and kernel, and a beta newer than those, when they are an
+// update for the phone. A phone that is not connected or cannot tell counts with what was last read from it.
+// With no phone read yet, a release counts when it was published after the notice was first used.
+// A release is named once, and not at all when it is downloaded already.
+std::vector<const Release*> NoticeReleases(const DeviceInfo& d) {
+    std::vector<const Release*> out;
+    if (d.os == "hyperos") return out;  // LineageOS is not installed, so nothing is an update
+    DeviceInfo phone = d;
+    bool known = d.os == "lineage" && !d.romBuild.empty();
+    if (!known && !g_notice.romBuild.empty() && (d.serial.empty() || d.serial == g_notice.serial)) {
+        phone.serial = g_notice.serial;
+        phone.romBuild = g_notice.romBuild;
+        phone.kernel = g_notice.kernel;
+        known = true;
+    }
+    auto roms = ReleasesOf(ReleaseKind::Rom), kernels = ReleasesOf(ReleaseKind::Kernel);
+    const Release* candidates[] = {roms.empty() ? nullptr : roms[0], kernels.empty() ? nullptr : kernels[0], NewBeta(ReleaseKind::Rom),
+                                   NewBeta(ReleaseKind::Kernel)};
+    for (const Release* r : candidates) {
+        if (!r || !r->manifest.valid || Contains(g_notice.shown, r->tag) || Downloaded(*r)) continue;
+        bool news = !known ? r->publishedAt > g_notice.since
+                    : r->kind == ReleaseKind::Rom ? NewerBuild(r->manifest.build, phone.romBuild)
+                                                  : KernelUpdate(*r, phone);
+        if (news) out.push_back(r);
+    }
+    return out;
+}
+
+// Opens the notice when a release check or the phone brings something new. It waits until phones were looked for
+// once, so a connected phone that is up to date gets none.
+void CheckNotice(const DeviceInfo& d) {
+    RememberPhone(d);
+    if (!g_releaseRound || (!g_monitor.Polled() && g_toolsError.empty())) return;
+    std::string key = std::to_string(g_releaseRound) + "|" + d.serial + "|" + d.os + "|" + d.romBuild + "|" + d.kernel;
+    if (key == g_noticeKey) return;
+    g_noticeKey = key;
+    auto news = NoticeReleases(d);
+    if (news.empty()) return;
+    // Tags of releases that are gone are dropped, so the list stays short.
+    auto listed = [](const std::string& tag) {
+        for (auto& r : g_releases)
+            if (r.tag == tag) return true;
+        return false;
+    };
+    auto& shown = g_notice.shown;
+    shown.erase(std::remove_if(shown.begin(), shown.end(), [&](const std::string& t) { return !listed(t); }), shown.end());
+    g_noticeTags.clear();
+    std::string names;
+    for (const Release* r : news) {
+        g_noticeTags.push_back(r->tag);
+        shown.push_back(r->tag);
+        names += " " + r->tag;
+    }
+    SaveNoticeState(g_notice);
+    Diag("Update notice shown for" + names);
+    g_confirm = Confirm::UpdateNotice;
+}
+
 // ---------- confirmation dialogs ----------
 
 // Line across the whole dialog, past its padding.
@@ -2287,7 +2472,11 @@ std::string RestartNote(const DeviceInfo& d, Confirm which) {
     bool inRecovery = d.mode == Mode::Recovery || d.mode == Mode::Sideload;
     bool inBootloader = d.mode == Mode::Bootloader;
     bool gapps = g_gappsOn && which != Confirm::StartKernel;  // kernel installs never include GApps
-    std::string then = gapps ? ", then to Lineage recovery to install GApps, then starts Android." : ", then starts Android.";
+    bool extra = ExtraZipUsed();
+    std::string then = gapps && extra ? ", then to Lineage recovery to install GApps and the additional ZIP, then starts Android."
+                       : gapps        ? ", then to Lineage recovery to install GApps, then starts Android."
+                       : extra        ? ", then to Lineage recovery to install the additional ZIP, then starts Android."
+                                      : ", then starts Android.";
     switch (which) {
         case Confirm::StartBackup:
             if (g_backupMethod == 0) return "";
@@ -2307,7 +2496,6 @@ std::string RestartNote(const DeviceInfo& d, Confirm which) {
                 if (which == Confirm::StartKernel) {
                     auto kernels = InstallList(ReleaseKind::Kernel);
                     logical = g_kernelSel < (int)kernels.size() && !ImagesOf(kernels[g_kernelSel], kLogical).empty();
-                    then = ", then starts Android.";
                 } else {
                     for (auto& p : LocalImages(g_localPath))
                         if (Contains(kLogical, p)) logical = true;
@@ -2364,6 +2552,33 @@ void ConfirmDialog(const DeviceInfo& d) {
             int r = DialogButtons("Close flasher", "Open release page", Btn::Primary, true);
             if (r == 1) PostMessageW(g_hwnd, WM_CLOSE, 0, 0);
             if (r == 2) OpenUrl(g_toolUpdate.url.c_str());
+        } else if (g_confirm == Confirm::UpdateNotice) {
+            std::vector<std::pair<std::string, std::string>> rows;
+            const Release* first = nullptr;
+            bool stable = false, betas = false;
+            for (auto& tag : g_noticeTags)
+                for (auto& r : g_releases) {
+                    if (r.tag != tag) continue;
+                    bool rom = r.kind == ReleaseKind::Rom;
+                    rows.push_back({r.beta ? (rom ? "Beta ROM" : "Beta kernel") : rom ? "ROM" : "Kernel", ReleaseLabel(r)});
+                    (r.beta ? betas : stable) = true;
+                    if (!first) first = &r;
+                }
+            if (!first) {
+                close();  // the releases are gone from the list
+            } else {
+                std::string have = d.os == "lineage" ? RomName(d) : "";
+                DialogHeader(icon::download, stable && betas ? "Update and beta update available" : betas ? "Beta update available" : "Update available",
+                             have.empty() ? "Published " + first->published : "This phone has " + have, false);
+                Gap(18);
+                DialogTable(rows);
+                int r = DialogButtons("Later", "Go to Install", Btn::Primary, true);
+                if (r == 1 || ImGui::IsKeyPressed(ImGuiKey_Escape)) close();
+                if (r == 2) {
+                    OpenInstall(first);
+                    close();
+                }
+            }
         } else if (g_confirm == Confirm::StopJob) {
             JobSnapshot s = g_job->Snapshot();
             bool writing = !s.cancellable;
@@ -2533,6 +2748,9 @@ void ConfirmDialog(const DeviceInfo& d) {
                     break;
                 default: break;
             }
+            bool extra = ExtraZipUsed() && (g_confirm == Confirm::StartFirst || g_confirm == Confirm::StartRom || g_confirm == Confirm::StartKernel ||
+                                            g_confirm == Confirm::StartLocal);
+            if (extra) rows.push_back({"Additional ZIP", g_settings.extraZip});
             DialogHeader(erase ? icon::erase : glyph, title, PhoneLine(d), erase);
             Gap(18);
             DialogTable(rows);
@@ -2572,6 +2790,7 @@ void ConfirmDialog(const DeviceInfo& d) {
                 close();
                 g_monitor.Select(d.serial);
                 std::wstring gappsFile = Widen(g_settings.gappsFile);
+                std::wstring extraZip = extra ? ExtraZipPath(g_settings) : std::wstring();
                 if (which == Confirm::StartGapps) {
                     GappsOptions o;
                     o.gapps = CurrentGapps(true);
@@ -2584,6 +2803,7 @@ void ConfirmDialog(const DeviceInfo& d) {
                     o.rom.release = std::make_shared<Release>(*roms[g_romSel]);
                     o.rom.gapps = CurrentGapps(g_gappsOn);
                     o.rom.gappsFile = gappsFile;
+                    o.rom.extraZip = extraZip;
                     o.rom.cleanInstall = true;
                     StartJob("First install", [o](JobPtr j, Context c) { RunFirstInstall(j, c, o); }, true);
                 } else if (which == Confirm::StartRom) {
@@ -2591,17 +2811,20 @@ void ConfirmDialog(const DeviceInfo& d) {
                     o.release = std::make_shared<Release>(*roms[g_romSel]);
                     o.gapps = CurrentGapps(g_gappsOn);
                     o.gappsFile = gappsFile;
+                    o.extraZip = extraZip;
                     o.cleanInstall = g_clean;
                     StartJob("Installing " + ReleaseLabel(*o.release), [o](JobPtr j, Context c) { RunRomInstall(j, c, o); }, true);
                 } else if (which == Confirm::StartKernel) {
                     ImageOptions o;
                     o.release = std::make_shared<Release>(*kernels[g_kernelSel]);
+                    o.extraZip = extraZip;
                     StartJob("Installing " + ReleaseLabel(*o.release), [o](JobPtr j, Context c) { RunImageFlash(j, c, o); }, true);
                 } else if (which == Confirm::StartLocal && g_localKind == 0) {
                     RomOptions o;
                     o.localZip = g_localPath;
                     o.gapps = CurrentGapps(g_gappsOn);
                     o.gappsFile = gappsFile;
+                    o.extraZip = extraZip;
                     o.cleanInstall = g_clean;
                     StartJob("Installing ROM package", [o](JobPtr j, Context c) { RunRomInstall(j, c, o); }, true);
                 } else if (which == Confirm::StartLocal) {
@@ -2609,6 +2832,7 @@ void ConfirmDialog(const DeviceInfo& d) {
                     o.localFolder = g_localPath;
                     o.gapps = CurrentGapps(g_gappsOn);
                     o.gappsFile = gappsFile;
+                    o.extraZip = extraZip;
                     StartJob("Flashing images", [o](JobPtr j, Context c) { RunImageFlash(j, c, o); }, true);
                 } else if (which == Confirm::StartFirmware) {
                     FirmwareOptions o;
@@ -2646,6 +2870,11 @@ void Init(HWND__* hwnd) {
     DiagOpen();
     Diag(std::string("LOS Xiaomi 17 Ultra Flasher ") + kAppVersion + " started");
     g_settings = LoadSettings();
+    g_notice = LoadNoticeState();
+    if (g_notice.since.empty()) {
+        g_notice.since = UtcNow();
+        SaveNoticeState(g_notice);
+    }
     g_hasPending = LoadPendingFlash(g_pending);
     if (g_hasPending) Diag("Unfinished flash recorded: " + g_pending.what + " on " + g_pending.serial + ", started " + g_pending.date);
     // Once per start, whatever the check-on-start setting says. Stays quiet when offline or up to date.
@@ -2699,7 +2928,7 @@ void Frame() {
     std::lock_guard<std::mutex> l(g_mu);
     for (auto& r : g_releases)
         if (r.kind == ReleaseKind::Rom && !r.beta && r.manifest.valid) {
-            romNew = !d.romBuild.empty() && r.manifest.build > d.romBuild;
+            romNew = !d.romBuild.empty() && NewerBuild(r.manifest.build, d.romBuild);
             break;
         }
 
@@ -2730,6 +2959,7 @@ void Frame() {
     }
     // Shown once nothing else is open and no job is running, and it cannot be dismissed.
     if (!g_toolUpdate.version.empty() && g_confirm == Confirm::None && !(g_job && g_job->Snapshot().running)) g_confirm = Confirm::ToolUpdate;
+    if (g_confirm == Confirm::None && !g_job) CheckNotice(d);
     ConfirmDialog(d);
     ImGui::EndChild();
     ImGui::PopStyleVar();

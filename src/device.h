@@ -1,4 +1,5 @@
 #pragma once
+#include <atomic>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -19,7 +20,7 @@ struct DeviceInfo {
     std::string slot;           // "a" or "b"
     std::string romVersion;     // ro.lineage.version
     std::string hyperosVersion; // ro.mi.os.version.name
-    std::string romBuild;       // date part, YYYYMMDD
+    std::string romBuild;       // YYYYMMDD, or YYYYMMDD-V2 and so on for a later build of that date
     std::string kernel;         // uname -r
     std::string securityPatch;
     std::string region;         // ro.boot.hwc
@@ -36,6 +37,7 @@ class DeviceMonitor {
 public:
     void SetTools(const PlatformTools& t);
     void Refresh();             // blocking, call from a worker thread
+    bool Polled() const { return polled_; }  // phones were looked for at least once
     DeviceInfo Get();
     void Invalidate();          // forget cached details after a mode change
     void Select(const std::string& serial);  // phone shown and used by jobs
@@ -49,6 +51,7 @@ private:
     PlatformTools tools_;
     DeviceInfo info_;
     std::string detailsFor_;    // serial + mode the details belong to
+    std::atomic<bool> polled_{false};
 };
 
 std::string AdbShell(const PlatformTools& t, const std::string& serial, const std::string& cmd, int* exitCode = nullptr);

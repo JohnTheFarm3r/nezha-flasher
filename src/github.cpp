@@ -1,5 +1,6 @@
 #include "github.h"
 
+#include <algorithm>
 #include <ctime>
 #include <fstream>
 #include <mutex>
@@ -59,7 +60,8 @@ Manifest ParseManifest(const std::string& text, ReleaseKind kind) {
     m.device = j.value("device", "");
     m.version = j.value("version", "");
     m.build = j.value("build", "");
-    m.requiresRom = j.value("requires_rom", "");
+    if (kind == ReleaseKind::Rom) m.build = NormalBuild(m.build);
+    m.requiresRom = NormalBuild(j.value("requires_rom", ""));
     m.anti = j.value("anti", -1);
     const char* want = kind == ReleaseKind::Rom ? "rom" : kind == ReleaseKind::Kernel ? "kernel" : "firmware";
     if (m.type != want) {
@@ -239,6 +241,8 @@ bool FetchReleases(std::vector<Release>& out, std::string& error, int maxAgeSeco
         }
         out.push_back(std::move(rel));
     }
+    // Newest first. GitHub orders by the date of the tagged commit, which releases share, not by when they were published.
+    std::stable_sort(out.begin(), out.end(), [](const Release& a, const Release& b) { return a.publishedAt > b.publishedAt; });
     return true;
 }
 

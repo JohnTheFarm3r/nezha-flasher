@@ -33,7 +33,7 @@ struct Manifest {
 
 struct Release {
     std::string tag, title, body, published;
-    std::string publishedAt;  // full timestamp, to tell which of two releases is newer
+    std::string publishedAt;  // full timestamp: releases are listed newest first by it
     bool beta = false;        // a prerelease on GitHub, or a tag ending in -beta
     ReleaseKind kind = ReleaseKind::Unknown;
     std::vector<Asset> assets;

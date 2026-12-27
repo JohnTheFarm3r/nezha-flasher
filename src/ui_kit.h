@@ -125,7 +125,8 @@ bool ListRow(const char* id, const std::string& title, const std::string& sub, b
 bool CheckRow(const char* id, bool* v, const std::string& title, const std::string& sub, const std::string& badge, const std::string& right,
               int index, int count, bool monoSub = false);
 // Path box with a button at its end. Returns true when the button is pressed.
-bool PathBox(const char* id, const char* glyph, const std::string& path, const char* button, const char* placeholder = "");
+// required: an empty box is shown as something still missing.
+bool PathBox(const char* id, const char* glyph, const std::string& path, const char* button, const char* placeholder = "", bool required = true);
 
 void Pill(const std::string& text, Tone tone);
 float PillWidth(const std::string& text);

@@ -6,6 +6,7 @@
 
 #include <chrono>
 #include <ctime>
+#include <filesystem>
 #include <fstream>
 #include <map>
 #include <set>
@@ -118,6 +119,7 @@ int Adb(JobPtr& job, Context& ctx, const std::string& serial, std::vector<std::s
 }
 
 const char* kSideloadCancel = "Tap Cancel on the phone's ADB Sideload screen. The phone restarts after that.";
+const char* kExtraMissing = "The additional ZIP was not found. Import it again in Settings. Nothing was flashed.";
 
 // Restarts the phone over adb. From Android it first asks the power manager, which closes apps and shuts the
 // system down cleanly, like the power menu. Android only allows that from adb for some targets (recovery needs a
@@ -296,50 +298,132 @@ bool GetGapps(JobPtr& job, Context& ctx, GappsChoice choice, const std::wstring&
     return true;
 }
 
-// Full reboot to recovery, ADB sideload, then start Android.
-bool SideloadGapps(JobPtr& job, Context& ctx, DeviceInfo& d, const std::wstring& gapps, int rebootStep, int sideStep) {
-    if (d.mode == Mode::Recovery || d.mode == Mode::Sideload) {
-        job->Skip(rebootStep, "Already in recovery");
-    } else {
-        job->Begin(rebootStep);
-        auto restart = [&](DeviceInfo& p) {
-            if (p.mode == Mode::Bootloader || p.mode == Mode::FastbootD) Fastboot(job, ctx, p.serial, {"reboot", "recovery"});
-            else AdbReboot(job, ctx, p, "recovery");
-        };
-        restart(d);
-        if (!WaitModeOrAsk(job, ctx, {Mode::Recovery, Mode::Sideload}, 180, d, "Recovery did not answer over USB.", restart))
-            return job->Fail("Recovery did not answer over USB. Install GApps from recovery manually.");
-        job->Done(rebootStep);
-    }
+std::string FileName(const std::wstring& path) { return Narrow(std::filesystem::path(path).filename().wstring()); }
 
-    job->Begin(sideStep);
+// Restarts to recovery. what names the package in the message when recovery does not answer.
+bool RebootToRecovery(JobPtr& job, Context& ctx, DeviceInfo& d, int step, const std::string& what) {
+    if (d.mode == Mode::Recovery || d.mode == Mode::Sideload) {
+        job->Skip(step, "Already in recovery");
+        return true;
+    }
+    job->Begin(step);
+    auto restart = [&](DeviceInfo& p) {
+        if (p.mode == Mode::Bootloader || p.mode == Mode::FastbootD) Fastboot(job, ctx, p.serial, {"reboot", "recovery"});
+        else AdbReboot(job, ctx, p, "recovery");
+    };
+    restart(d);
+    if (!WaitModeOrAsk(job, ctx, {Mode::Recovery, Mode::Sideload}, 180, d, "Recovery did not answer over USB.", restart))
+        return job->Fail("Recovery did not answer over USB. Install " + what + " from recovery manually.");
+    job->Done(step);
+    return true;
+}
+
+// Puts recovery into ADB sideload and sends one ZIP, as progress of the running step. False when recovery did not
+// install it; problem is set when the phone did not get into sideload at all.
+bool SideloadZip(JobPtr& job, Context& ctx, DeviceInfo& d, const std::wstring& zip, int step, std::string& problem) {
+    problem.clear();
     if (d.mode != Mode::Sideload) {
         auto toSideload = [&](DeviceInfo& p) {
             if (p.mode == Mode::Recovery) Adb(job, ctx, p.serial, {"reboot", "sideload"});
         };
         toSideload(d);
-        if (!WaitModeOrAsk(job, ctx, {Mode::Sideload}, 120, d, "Recovery did not enter ADB sideload.", toSideload))
-            return job->Fail("Recovery did not enter ADB sideload.");
+        if (!WaitModeOrAsk(job, ctx, {Mode::Sideload}, 120, d, "Recovery did not enter ADB sideload.", toSideload)) {
+            problem = "Recovery did not enter ADB sideload.";
+            return false;
+        }
     }
     job->Hint("If the phone asks to install anyway, tap Yes on the phone.");
-    std::string name = Narrow(gapps.substr(gapps.find_last_of(L"\\/") + 1));
+    std::string name = FileName(zip);
     job->Log("adb sideload " + name);
-    auto r = RunProcess(ctx.tools.adb, {"-s", d.serial, "sideload", Narrow(gapps)},
+    auto r = RunProcess(ctx.tools.adb, {"-s", d.serial, "sideload", Narrow(zip)},
                         [&](const std::string& line) {
                             // adb prints "serving: '<file>'  (~N%)" for every percent; show one line that counts up.
                             auto open = line.find("(~");
                             if (line.rfind("serving:", 0) == 0 && open != std::string::npos) {
                                 int pct = atoi(line.c_str() + open + 2);
                                 job->LogUpdate("  Sending " + name + "  " + std::to_string(pct) + "%", "  Sending " + name);
-                                job->Progress(sideStep, pct / 100.0f, std::to_string(pct) + "%");
+                                job->Progress(step, pct / 100.0f, std::to_string(pct) + "%");
                                 return;
                             }
                             job->Log("  " + line);
                         });
-    if (r.exitCode != 0) return job->Fail("GApps installation failed. The phone stays in recovery.");
-    job->Done(sideStep, name);
+    Diag("  adb sideload exit code " + std::to_string(r.exitCode));
+    job->Hint("");
+    return r.exitCode == 0;
+}
+
+// Full reboot to recovery, ADB sideload, then start Android unless another ZIP follows.
+bool SideloadGapps(JobPtr& job, Context& ctx, DeviceInfo& d, const std::wstring& gapps, int rebootStep, int sideStep, bool startAndroid = true) {
+    if (!RebootToRecovery(job, ctx, d, rebootStep, "GApps")) return false;
+    job->Begin(sideStep);
+    std::string problem;
+    if (!SideloadZip(job, ctx, d, gapps, sideStep, problem))
+        return job->Fail(problem.empty() ? "GApps installation failed. The phone stays in recovery." : problem);
+    job->Done(sideStep, FileName(gapps));
     WaitMode(job, ctx, {Mode::Recovery, Mode::Sideload}, 60, d);
-    Adb(job, ctx, d.serial, {"reboot"});
+    if (startAndroid) Adb(job, ctx, d.serial, {"reboot"});
+    return true;
+}
+
+// The additional ZIP of the expert settings, sideloaded with the phone already in recovery. Recovery can refuse a
+// ZIP, and the flash before it is finished either way, so a failure is a question to the user and never fails the
+// job. False when the phone is left in ADB sideload for the user instead of being started.
+bool SideloadExtra(JobPtr& job, Context& ctx, DeviceInfo& d, const std::wstring& zip, int step, std::string& note) {
+    std::string name = FileName(zip);
+    job->Begin(step, name);
+    // Recovery takes a moment to leave ADB sideload after the ZIP before this one. It is entered again for this one.
+    if (!WaitMode(job, ctx, {Mode::Recovery}, 30, d)) d = Current(ctx);
+    for (;;) {
+        std::string problem;
+        bool ok = SideloadZip(job, ctx, d, zip, step, problem);
+        WaitMode(job, ctx, {Mode::Recovery, Mode::Sideload}, 60, d);  // recovery shows its result, then answers again
+        if (ok) {
+            job->Done(step, name);
+            Adb(job, ctx, d.serial, {"reboot"});
+            return true;
+        }
+        job->Log(name + " was not installed");
+        int pick = job->AskChoice(name + " was not installed. " + (problem.empty() ? "" : problem + " ") +
+                                      "Everything before it is flashed. Check the ZIP and try again, keep the phone in ADB sideload to install a ZIP "
+                                      "yourself, or start Android without it.",
+                                  {"Try again", "Stay in sideload", "Start Android"});
+        d = Current(ctx);
+        if (pick == 0) {
+            job->Progress(step, -1.0f, name);
+            continue;
+        }
+        job->FailStep(step, "Not installed");
+        if (pick == 1) {
+            if (d.mode == Mode::Recovery) {
+                Adb(job, ctx, d.serial, {"reboot", "sideload"});
+                WaitMode(job, ctx, {Mode::Sideload}, 60, d);
+            }
+            note = name + " was not installed. The phone waits in ADB sideload for a ZIP from you. Start Android from Restart modes afterwards.";
+            return false;
+        }
+        if (pick == 2) {
+            bool inSideload = d.mode == Mode::Sideload;
+            Adb(job, ctx, d.serial, {"reboot"});
+            note = name + " was not installed. " + (inSideload ? kSideloadCancel : note);
+        }
+        return pick == 2;
+    }
+}
+
+// The end of an install: GApps and the additional ZIP from recovery when they are part of it, then Android.
+// False when the job failed. note is what the finished job says.
+bool StartAndroid(JobPtr& job, Context& ctx, DeviceInfo& d, const std::wstring& gapps, const std::wstring& extra, int sRec, int sSide,
+                  int sExtra, int sEnd, std::string& note) {
+    if (sSide < 0 && sExtra < 0) {
+        job->Begin(sEnd);
+        Fastboot(job, ctx, d.serial, {"reboot"});
+        job->Done(sEnd);
+        return true;
+    }
+    if (sSide >= 0 ? !SideloadGapps(job, ctx, d, gapps, sRec, sSide, sExtra < 0) : !RebootToRecovery(job, ctx, d, sRec, FileName(extra)))
+        return false;
+    if (sExtra >= 0 && !SideloadExtra(job, ctx, d, extra, sExtra, note)) job->Skip(sEnd, "Not started");
+    else job->Done(sEnd);
     return true;
 }
 
@@ -526,12 +610,14 @@ void RunRomInstall(JobPtr job, Context ctx, RomOptions opt) {
     int sGapps = opt.gapps != GappsChoice::None ? job->AddStep("Get GApps") : -1;
     int sBoot = job->AddStep("Restart to bootloader");
     int sFlash = job->AddStep(opt.cleanInstall ? "Erase data and flash ROM" : "Flash ROM");
-    int sRec = opt.gapps != GappsChoice::None ? job->AddStep("Restart to recovery") : -1;
-    int sSide = opt.gapps != GappsChoice::None ? job->AddStep("Install GApps") : -1;
+    int sRec = sGapps >= 0 || !opt.extraZip.empty() ? job->AddStep("Restart to recovery") : -1;
+    int sSide = sGapps >= 0 ? job->AddStep("Install GApps") : -1;
+    int sExtra = !opt.extraZip.empty() ? job->AddStep("Install additional ZIP") : -1;
     int sEnd = job->AddStep("Start Android");
 
     DeviceInfo d;
     if (!RequirePhone(job, ctx, d)) return;
+    if (sExtra >= 0 && !FileExists(opt.extraZip)) return (void)job->Fail(kExtraMissing);
 
     std::wstring zip;
     int flashCount = 0;
@@ -549,16 +635,10 @@ void RunRomInstall(JobPtr job, Context ctx, RomOptions opt) {
     MarkUnfinished(job, d, "ROM");
     if (!FlashRom(job, ctx, d, zip, flashCount, opt.cleanInstall, slot, sFlash)) return;
 
-    if (sSide >= 0) {
-        if (!SideloadGapps(job, ctx, d, gapps, sRec, sSide)) return;
-        job->Done(sEnd);
-    } else {
-        job->Begin(sEnd);
-        Fastboot(job, ctx, d.serial, {"reboot"});
-        job->Done(sEnd);
-    }
-    job->Finish(true, opt.cleanInstall ? "The first boot after a clean install takes longer than usual."
-                                       : "The first boot after an update can take a little longer than usual.");
+    std::string note = opt.cleanInstall ? "The first boot after a clean install takes longer than usual."
+                                        : "The first boot after an update can take a little longer than usual.";
+    if (!StartAndroid(job, ctx, d, gapps, opt.extraZip, sRec, sSide, sExtra, sEnd, note)) return;
+    job->Finish(true, note);
 }
 
 void RunImageFlash(JobPtr job, Context ctx, ImageOptions opt) {
@@ -572,12 +652,14 @@ void RunImageFlash(JobPtr job, Context ctx, ImageOptions opt) {
     int sFastd = job->AddStep("Restart to fastbootd");
     int sFlashL = job->AddStep("Flash system partitions");
     int sGapps = opt.gapps != GappsChoice::None ? job->AddStep("Get GApps") : -1;
-    int sRec = opt.gapps != GappsChoice::None ? job->AddStep("Restart to recovery") : -1;
-    int sSide = opt.gapps != GappsChoice::None ? job->AddStep("Install GApps") : -1;
+    int sRec = sGapps >= 0 || !opt.extraZip.empty() ? job->AddStep("Restart to recovery") : -1;
+    int sSide = sGapps >= 0 ? job->AddStep("Install GApps") : -1;
+    int sExtra = !opt.extraZip.empty() ? job->AddStep("Install additional ZIP") : -1;
     int sEnd = job->AddStep("Start Android");
 
     DeviceInfo d;
     if (!RequirePhone(job, ctx, d)) return;
+    if (sExtra >= 0 && !FileExists(opt.extraZip)) return (void)job->Fail(kExtraMissing);
 
     std::string romBuild = d.romBuild;  // read in Android, before the restart to the bootloader
     std::wstring folder = opt.localFolder;
@@ -673,15 +755,9 @@ void RunImageFlash(JobPtr job, Context ctx, ImageOptions opt) {
     if (remote) SaveInstalledKernel({d.serial, opt.release->tag, opt.release->manifest.build, romBuild});
     else ForgetInstalledKernel(d.serial);
 
-    if (sSide >= 0) {
-        if (!SideloadGapps(job, ctx, d, gapps, sRec, sSide)) return;
-        job->Done(sEnd);
-    } else {
-        job->Begin(sEnd);
-        Fastboot(job, ctx, d.serial, {"reboot"});
-        job->Done(sEnd);
-    }
-    job->Finish(true);
+    std::string note;
+    if (!StartAndroid(job, ctx, d, gapps, opt.extraZip, sRec, sSide, sExtra, sEnd, note)) return;
+    job->Finish(true, note);
 }
 
 struct FirmwareItem {
@@ -820,12 +896,14 @@ void RunFirstInstall(JobPtr job, Context ctx, FirstInstallOptions opt) {
     int sAnti = job->AddStep("Check phone");
     int sFw = job->AddStep("Flash firmware");
     int sFlash = job->AddStep("Erase data and flash ROM");
-    int sRec = sGapps >= 0 ? job->AddStep("Restart to recovery") : -1;
+    int sRec = sGapps >= 0 || !opt.rom.extraZip.empty() ? job->AddStep("Restart to recovery") : -1;
     int sSide = sGapps >= 0 ? job->AddStep("Install GApps") : -1;
+    int sExtra = !opt.rom.extraZip.empty() ? job->AddStep("Install additional ZIP") : -1;
     int sEnd = job->AddStep("Start Android");
 
     DeviceInfo d;
     if (!RequirePhone(job, ctx, d)) return;
+    if (sExtra >= 0 && !FileExists(opt.rom.extraZip)) return (void)job->Fail(kExtraMissing);
     std::vector<FirmwareItem> plan;
     std::wstring folder;
     if (!PrepareFirmware(job, ctx, fwRel, opt.firmware, sFwDown, sFwVerify, sFwUnpack, plan, folder)) return;
@@ -849,15 +927,9 @@ void RunFirstInstall(JobPtr job, Context ctx, FirstInstallOptions opt) {
     // The proven firmware script leaves the phone in the bootloader and the ROM is flashed next, without a restart.
     if (!FlashRom(job, ctx, d, zip, flashCount, true, slot, sFlash)) return;
 
-    if (sSide >= 0) {
-        if (!SideloadGapps(job, ctx, d, gapps, sRec, sSide)) return;
-        job->Done(sEnd);
-    } else {
-        job->Begin(sEnd);
-        Fastboot(job, ctx, d.serial, {"reboot"});
-        job->Done(sEnd);
-    }
-    job->Finish(true, "The first boot after a clean install takes longer than usual.");
+    std::string note = "The first boot after a clean install takes longer than usual.";
+    if (!StartAndroid(job, ctx, d, gapps, opt.rom.extraZip, sRec, sSide, sExtra, sEnd, note)) return;
+    job->Finish(true, note);
 }
 
 void RunBackup(JobPtr job, Context ctx, BackupOptions opt) {

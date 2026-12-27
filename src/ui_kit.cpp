@@ -666,7 +666,7 @@ static std::string FitStart(const std::string& s, float w) {
     return "\xe2\x80\xa6";
 }
 
-bool PathBox(const char* id, const char* glyph, const std::string& path, const char* button, const char* placeholder) {
+bool PathBox(const char* id, const char* glyph, const std::string& path, const char* button, const char* placeholder, bool required) {
     float w = AvailW();
     float h = S(42);
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -680,7 +680,7 @@ bool PathBox(const char* id, const char* glyph, const std::string& path, const c
     float textW = w - S(36) - bw - S(18);
     if (path.empty()) {
         ImGui::PushFont(g_fonts.regular, 12.5f);
-        DrawText(dl, p.x + S(36), p.y + h / 2, col::warn, placeholder);
+        DrawText(dl, p.x + S(36), p.y + h / 2, required ? col::warn : col::text3, placeholder);
     } else {
         ImGui::PushFont(g_fonts.mono, 12.5f);
         DrawText(dl, p.x + S(36), p.y + h / 2, col::text, FitStart(path, textW));

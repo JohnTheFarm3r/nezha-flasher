@@ -24,6 +24,7 @@ struct RomOptions {
     std::wstring localZip;
     GappsChoice gapps = GappsChoice::Latest;
     std::wstring gappsFile;
+    std::wstring extraZip;             // additional ZIP, sideloaded after GApps; empty for none
     bool cleanInstall = false;         // only after the confirmation dialog
 };
 
@@ -32,6 +33,7 @@ struct ImageOptions {
     std::wstring localFolder;
     GappsChoice gapps = GappsChoice::None;
     std::wstring gappsFile;
+    std::wstring extraZip;
 };
 
 struct FirmwareOptions {
