@@ -178,7 +178,8 @@ class MainActivity : ComponentActivity() {
     private fun showPicker() {
         val intent = if (pickFolder) Intent(Intent.ACTION_OPEN_DOCUMENT_TREE)
         else Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
-            .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream"))
+            .putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("application/zip", "application/x-zip-compressed", "application/octet-stream",
+                "application/vnd.android.package-archive"))  // root methods also come as an APK that recovery installs
         runCatching { picker.launch(intent) }.onFailure { toast(R.string.no_picker) }
     }
 

@@ -51,6 +51,14 @@ void Job::Skip(int i, const std::string& detail) {
     Diag("Step skipped: " + s_.steps[i].title + (detail.empty() ? "" : " (" + detail + ")"));
 }
 
+void Job::FailStep(int i, const std::string& detail) {
+    std::lock_guard<std::mutex> l(mu_);
+    s_.steps[i].state = StepState::Failed;
+    if (!detail.empty()) s_.steps[i].detail = detail;
+    Diag("Step failed: " + s_.steps[i].title + (detail.empty() ? "" : " (" + detail + ")"));
+    s_.hint.clear();
+}
+
 bool Job::Fail(const std::string& message) {
     std::lock_guard<std::mutex> l(mu_);
     for (auto& st : s_.steps)
@@ -109,6 +117,29 @@ void Job::Answer(bool retry) {
         std::lock_guard<std::mutex> l(mu_);
         if (s_.prompt.empty()) return;
         answer_ = retry ? 1 : -1;
+    }
+    cv_.notify_all();
+}
+
+int Job::AskChoice(const std::string& message, const std::vector<std::string>& choices) {
+    std::unique_lock<std::mutex> l(mu_);
+    s_.prompt = message;
+    s_.choices = choices;
+    answer_ = 0;
+    Diag("Asked user: " + message);
+    cv_.wait(l, [&] { return answer_ != 0; });
+    s_.prompt.clear();
+    s_.choices.clear();
+    int index = answer_ > 0 ? answer_ - 1 : -1;
+    Diag(index >= 0 && index < (int)choices.size() ? "User pressed " + choices[index] : std::string("No answer, the flasher is closing"));
+    return index;
+}
+
+void Job::Choose(int index) {
+    {
+        std::lock_guard<std::mutex> l(mu_);
+        if (s_.choices.empty()) return;
+        answer_ = index + 1;
     }
     cv_.notify_all();
 }
