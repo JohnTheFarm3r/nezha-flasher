@@ -6,7 +6,7 @@ import { dialog, h, icon, pill, sub } from './ui.js';
 import { KOFI, backup, connectButton, device, firmware, home, install, romIsNew, settingsPage } from './pages.js';
 import { fetchGapps, fetchReleases } from './releases.js';
 import { markShown, noticeReleases, rememberPhone } from './notice.js';
-import { pendingFlash, settings } from './settings.js';
+import { allowedModes, pendingFlash, settings } from './settings.js';
 import * as storage from './storage.js';
 import * as dialogs from './dialogs.js';
 import { cleanLogs, diag } from './logs.js';
@@ -34,7 +34,7 @@ async function key() {
 function phoneCard(d) {
   const { phones } = app;
   if (!d.mode) return h('section', { class: 'phone off' }, h('div', {}, h('em', {}, icon('usb')), h('span', {}, h('strong', {}, phones.silent && phones.problem ? 'Phone does not answer' : phones.opening ? 'Connecting' : 'No phone connected'),
-    h('small', {}, phones.silent && phones.problem ? 'Unplug the cable and plug it in again.' : phones.opening ? 'Reading phone details' : 'Waiting for USB'))), connectButton(''));
+    h('small', {}, phones.silent && phones.problem ? 'Unplug the cable and plug it in again.' : phones.opening ? 'Reading phone details' : 'Waiting for USB'))), !S.job?.automatic && connectButton(''));
   return h('section', { class: 'phone', title: `Xiaomi 17 Ultra ${d.serial}` }, h('div', {}, h('em', {}, icon('phone')), h('span', {}, h('strong', {}, 'Xiaomi 17 Ultra'), h('small', { class: 'mono' }, ['nezha', d.serial].filter(Boolean).join(' · ')))),
     h('div', { class: 'pills' }, d.mode === 'unauthorized' ? pill('Allow USB debugging', 'warn') : pill(MODES[d.mode], 'accent'), d.slot && pill('Slot ' + d.slot.toUpperCase()), d.unlocked === 'yes' && pill('Unlocked'), d.unlocked === 'no' && pill('Locked', 'warn')),
     phones.devices.length > 1 && sub(`${phones.devices.length} phones connected. Choose one in Restart modes.`, 'warn'));
@@ -63,7 +63,7 @@ function draw() {
   timer = 0;
   const d = app.phones.info;
   trackPhone(d);
-  const sideKey = JSON.stringify([d, S.page, S.job?.running, !!S.job, app.phones.opening, app.phones.problem, app.phones.devices.length, S.round]);
+  const sideKey = JSON.stringify([d, S.page, S.job?.running, S.job?.automatic, !!S.job, app.phones.opening, app.phones.problem, app.phones.devices.length, S.round]);
   if (side.dataset.key !== sideKey) {
     side.dataset.key = sideKey;
     side.replaceChildren(...sidebar(d).filter(Boolean));
@@ -213,7 +213,7 @@ function closeJob(page) {
 
 // Only one tab can use the phone. The one that connects asks the others to let go of it.
 const tabs = new BroadcastChannel('phone');
-app.phones = new Phones({ usb: navigator.usb, key, log: diag, onChange: render });
+app.phones = new Phones({ usb: navigator.usb, key, log: diag, onChange: render, allowed: allowedModes });
 app.phones.onOpening = () => tabs.postMessage('release');
 tabs.onmessage = async () => {
   if (!app.phones.phone || S.job?.running) return;

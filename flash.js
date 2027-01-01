@@ -86,24 +86,42 @@ export async function checkSizes(io, images) {
   if (large) throw new PhoneError('refused', `${large.file} is too large for the phone. Nothing was flashed.`);
 }
 
+// Runs one command and writes its result and time to the log, the way fastboot prints it.
+async function logged(log, text, run) {
+  const start = Date.now(), line = (result) => `${text.padEnd(46)} ${result} [${((Date.now() - start) / 1000).toFixed(3).padStart(7)}s]`;
+  try {
+    const result = await run();
+    log(line('OKAY'));
+    return result;
+  } catch (e) {
+    log(line('FAILED') + (e.kind === 'refused' ? ` (remote: '${e.message}')` : ''));
+    throw e;
+  }
+}
+const kb = (data) => `(${Math.floor(data.length / 1024)} KB)`;
+const showInfo = (io, log) => (io.onInfo = (text) => text && log('(bootloader) ' + text));
+
 // slot is "a", "b", or "ab" for firmware, which goes to both slots at once.
 export async function flashImage(io, im, slot, onSent, log) {
   const logical = LOGICAL.includes(im.partition);
   const slotted = slot === 'ab' || (await io.getvar('has-slot:' + im.partition)) === 'yes';
   const target = slotted ? `${im.partition}_${slot}` : im.partition;
   log(`fastboot flash ${target} ${im.file}`);
+  showInfo(io, log);
   if (!logical) {
     // Sent as it is, also when it is a sparse image. checkSizes made sure that it fits.
     const data = await new ByteReader(await im.stream()).take(im.size);
-    await io.download(data, onSent);
-    await io.command('flash:' + target, WRITE_TIME);
+    await logged(log, `Sending '${target}' ${kb(data)}`, () => io.download(data, onSent));
+    await logged(log, `Writing '${target}'`, () => io.command('flash:' + target, WRITE_TIME));
     return;
   }
   const split = await splitImage(await im.stream(), im.size, Math.min(await mostAtOnce(io), PIECE));
-  await io.command(`resize-logical-partition:${target}:${split.size}`, WRITE_TIME);
+  await logged(log, `Resizing '${target}'`, () => io.command(`resize-logical-partition:${target}:${split.size}`, WRITE_TIME));
+  let part = 0;
   for await (const piece of split.pieces) {
-    await io.download(piece, onSent);
-    await io.command('flash:' + target, WRITE_TIME);
+    part++;
+    await logged(log, `Sending '${target}' part ${part} ${kb(piece)}`, () => io.download(piece, onSent));
+    await logged(log, `Writing '${target}' part ${part}`, () => io.command('flash:' + target, WRITE_TIME));
   }
 }
 
@@ -111,19 +129,20 @@ export async function startUpdate(io, slot, log) {
   const snapshot = await io.getvar('snapshot-update-status');
   if (snapshot && snapshot !== 'none') {
     log('fastboot snapshot-update cancel');
-    await io.command('snapshot-update:cancel', WRITE_TIME);
+    await logged(log, 'Cancelling the unfinished system update', () => io.command('snapshot-update:cancel', WRITE_TIME));
   }
   log(`fastboot set_active ${slot}`);
-  await io.command('set_active:' + slot);
+  await logged(log, `Setting current slot to '${slot}'`, () => io.command('set_active:' + slot));
 }
 
 // Lays out the system partitions anew. With wipe, nothing of the old layout stays.
 export async function updateSuper(io, rom, slot, wipe, log) {
+  showInfo(io, log);
   const name = (await io.getvar('super-partition-name')) || 'super';
   log(`fastboot update-super ${name}${wipe ? ' wipe' : ''}`);
-  await io.download(rom.superEmpty, () => {});
-  await io.command(`update-super:${name}${wipe ? ':wipe' : ''}`, WRITE_TIME);
-  for (const im of rom.logical) await io.command(`resize-logical-partition:${im.partition}_${slot}:0`, WRITE_TIME);
+  await logged(log, `Sending '${name}' ${kb(rom.superEmpty)}`, () => io.download(rom.superEmpty, () => {}));
+  await logged(log, 'Updating super partition', () => io.command(`update-super:${name}${wipe ? ':wipe' : ''}`, WRITE_TIME));
+  for (const { partition } of rom.logical) await logged(log, `Resizing '${partition}_${slot}'`, () => io.command(`resize-logical-partition:${partition}_${slot}:0`, WRITE_TIME));
 }
 
 // Android formats both again when it starts.
@@ -131,6 +150,6 @@ export async function eraseData(io, log, onPart) {
   for (const name of ['userdata', 'metadata']) {
     log('fastboot erase ' + name);
     onPart(name);
-    await io.command('erase:' + name, ERASE_TIME);
+    await logged(log, `Erasing '${name}'`, () => io.command('erase:' + name, ERASE_TIME));
   }
 }

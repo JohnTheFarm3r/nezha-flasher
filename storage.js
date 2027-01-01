@@ -90,12 +90,14 @@ const full = (size) => new Error(`There is not enough disk space. ${(size / 1e9)
 export async function download(p, signal, onProgress, log) {
   await navigator.storage.persist?.();
   const dir = await folder('downloads', p.tag);
-  const missing = [];
-  let done = 0;
+  const missing = [], count = p.pieces.length;
+  let done = 0, ready = 0;
   for (const piece of p.pieces) {
     if (await fileOf(dir, piece)) done += piece.size;
     else missing.push(piece);
   }
+  ready = count - missing.length;
+  log(`Downloading ${p.package.name}${ready ? `, ${ready} of ${count} parts are here already` : `, ${count} parts`}`);
   onProgress(done);
 
   const stop = new AbortController();
@@ -105,6 +107,7 @@ export async function download(p, signal, onProgress, log) {
       for (let attempt = 1; ; attempt++) {
         try {
           await write(dir, piece.name, await fetchPiece(FILES + p.path + '/' + piece.name, piece, both, (n) => onProgress((done += n))));
+          log(`${piece.name} downloaded, SHA-256 matches (${++ready} of ${count})`);
           break;
         } catch (e) {
           if (both.aborted || e.name === 'QuotaExceededError' || attempt === 6) throw e;

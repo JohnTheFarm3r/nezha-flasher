@@ -25,6 +25,15 @@ export const pendingFlash = {
   },
 };
 
+// The modes in which the browser was allowed to use a phone. It keeps the permission for each.
+export const allowedModes = {
+  get: (serial) => read('modes', {})[serial.toLowerCase()] || [],
+  add: (serial, mode) => {
+    const all = read('modes', {}), key = serial.toLowerCase();
+    if (!all[key]?.includes(mode)) write('modes', { ...all, [key]: [...(all[key] || []), mode] });
+  },
+};
+
 // Kernel release this page installed on a phone. The kernel version alone cannot tell releases apart.
 export const installedKernel = {
   get: (serial) => read('kernels', {})[serial] || null,

@@ -56,6 +56,7 @@ async function getPackage(job, ctx, p, sDown, sVerify) {
   }
   if (sVerify >= 0) job.begin(sVerify);
   await ctx.files.verifyPackage(p, job.abort.signal, (part) => sVerify >= 0 && job.progress(sVerify, part, p.package.name));
+  job.log(`${p.package.name}: SHA-256 matches, ${p.package.sha256}`);
   if (sVerify >= 0) job.done(sVerify, 'SHA-256 matches');
   return ctx.files.openPackage(p);
 }
@@ -76,6 +77,7 @@ async function getRom(job, ctx, opt, s) {
   const blob = opt.release ? await getPackage(job, ctx, opt.release, s.down, s.verify) : opt.file;
   job.begin(s.check);
   const rom = await prepareRom(blob);
+  job.log(`Partitions: ${[...rom.boot, ...rom.logical].map((im) => `${im.partition} (${bytes(im.size)})`).join(', ')}`);
   job.done(s.check, `${rom.boot.length + rom.logical.length} partitions`);
   return rom;
 }
@@ -106,12 +108,13 @@ async function toBootloader(job, ctx) {
 }
 
 // Checks done in the bootloader before anything is written. Returns the active slot.
-async function bootloaderChecks({ io }) {
+async function bootloaderChecks(job, { io }) {
   if ((await io.getvar('product')) !== PRODUCT) throw new JobError('This phone is not a Xiaomi 17 Ultra. Nothing was flashed.');
   if ((await io.getvar('is-userspace')) === 'yes') throw new JobError('The phone is not in bootloader fastboot. Nothing was flashed.');
   if ((await io.getvar('unlocked')) !== 'yes') throw new JobError('The bootloader is locked. This tool never unlocks or locks it. Nothing was flashed.');
   const slot = await io.getvar('current-slot');
   if (slot !== 'a' && slot !== 'b') throw new JobError('Could not read the active slot. Nothing was flashed.');
+  job.log(`Product ${PRODUCT}, bootloader unlocked, active slot ${slot}`);
   return slot;
 }
 
@@ -202,8 +205,15 @@ async function sideload(job, ctx, zip, step) {
   if (phone.info.mode !== 'sideload') phone = await ctx.phones.restart(job, 'sideload', { problem: 'Recovery did not enter ADB sideload.' });
   job.setHint('If the phone asks to install anyway, tap Yes on the phone.');
   job.log('adb sideload ' + zip.name);
+  const start = Date.now(), show = slowly((part) => job.progress(step, part, `${Math.floor(part * 100)}%`));
+  let served = 0;
   try {
-    await phone.io.sideload(zip, slowly((part) => job.progress(step, part, `${Math.floor(part * 100)}%`)));
+    await phone.io.sideload(zip, (part) => {
+      show(part);
+      const now = Math.floor(part * 10) * 10;
+      if (now > served) job.log(`serving: '${zip.name}' (~${(served = now)}%)`);
+    });
+    job.log(`Recovery installed ${zip.name} [${((Date.now() - start) / 1000).toFixed(3)}s]`);
   } finally {
     job.setHint('');
     await ctx.phones.drop();
@@ -286,7 +296,7 @@ async function begin(job, ctx, what, step, list) {
   job.lock();
   job.begin(step);
   const phone = await toBootloader(job, ctx);
-  const slot = await bootloaderChecks(phone);
+  const slot = await bootloaderChecks(job, phone);
   await checkSizes(phone.io, list);
   job.done(step, 'Slot ' + slot);
   // Recorded before the first write, so an interrupted flash is never mistaken for a finished one.

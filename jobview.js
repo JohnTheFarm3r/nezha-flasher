@@ -7,17 +7,17 @@ import { connectButton, saveLogs, savedBackupCard } from './pages.js';
 
 let built = null;
 
-const shape = (job) => JSON.stringify([job.running, job.cancellable, job.cancelled, job.hint, job.replug, job.waiting, job.prompt, job.choices.length, job.error, job.note, S.retry !== null, !!S.savedBackup,
+const shape = (job) => JSON.stringify([job.running, job.cancellable, job.cancelled, job.hint, job.replug, job.waiting, job.automatic, job.prompt, job.choices.length, job.error, job.note, S.retry !== null, !!S.savedBackup,
   app.phones.info.mode, app.phones.opening, job.steps.map((s) => [s.state, s.state === 'running' ? '' : s.detail])]);
 
 function current(job) {
   const at = job.steps.findIndex((s) => s.state === 'running'), step = job.steps[at];
-  const connect = job.waiting && !phoneReady(app.phones.info);
+  const connect = job.waiting && !job.automatic && !phoneReady(app.phones.info);
   const percent = h('b', { class: 'percent' }), bar = h('progress', { max: 1 }), detail = h('p', { class: 'mono sub' });
   const el = card(h('div', { class: 'between top' }, h('div', {}, sub(step ? `Step ${at + 1} of ${job.steps.length}` : 'Starting'), h('h2', { class: 'big' }, step ? step.title : 'Preparing')), percent), bar, detail,
     job.hint && banner('info', job.hint, 'warn'), job.prompt && banner('warning', job.prompt, 'warn'),
     (connect || job.choices.length > 0) && h('div', { class: 'buttons' }, connect && connectButton(), job.choices.map((c, i) => button(c.text, c.pick, { kind: i === 0 && !connect ? 'primary' : '' }))),
-    !job.prompt && !job.cancellable && !job.replug && !connect && banner('usb', 'The phone is being written. Do not unplug it and keep this page open.', 'warn'));
+    !job.prompt && !job.cancellable && !job.replug && !job.waiting && banner('usb', 'The phone is being written. Do not unplug it and keep this page open.', 'warn'));
   const update = () => {
     const part = step?.progress ?? -1;
     percent.textContent = part >= 0 ? Math.floor(part * 100) + '%' : '';

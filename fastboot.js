@@ -8,6 +8,7 @@ export class Fastboot {
   constructor(link) {
     this.link = link;
     this.queue = Promise.resolve();
+    this.onInfo = null;  // gets every message the phone sends while it works on a command
   }
 
   // One command at a time. Returns the text after OKAY, throws with the phone's own text after FAIL.
@@ -20,7 +21,8 @@ export class Fastboot {
         const rest = answer.slice(4);
         if (head === 'OKAY') return rest;
         if (head === 'FAIL') throw new PhoneError('refused', rest || 'The phone refused the command.');
-        if (head !== 'INFO' && head !== 'TEXT') throw new PhoneError('protocol', 'Unexpected answer from the phone.');
+        if (head === 'INFO' || head === 'TEXT') this.onInfo?.(rest.trim());
+        else throw new PhoneError('protocol', 'Unexpected answer from the phone.');
       }
     };
     const result = this.queue.then(run);

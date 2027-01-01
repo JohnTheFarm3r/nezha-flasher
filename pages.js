@@ -76,7 +76,7 @@ function connectCard(d) {
   const step = (n, title, text) => h('li', {}, h('b', {}, n), h('span', {}, h('strong', {}, title), h('small', {}, text)));
   return h('section', { class: 'card connect' }, gap(
     h('h2', { class: 'big' }, 'Connect your Xiaomi 17 Ultra'),
-    sub('In Android, recovery or fastboot. The browser asks once for each mode.'),
+    sub('In Android, recovery or fastboot. The browser asks once for each mode and remembers it.'),
     h('ol', {}, step('1', 'Turn on USB debugging in Android', 'In Developer options on the phone'), step('2', 'Connect the cable and click Connect phone', "Choose the phone in the browser's list"),
       step('3', 'Allow USB debugging on the phone', 'Tick Always allow from this computer')),
     !navigator.usb && banner('warning', 'This browser cannot use USB devices. Open this page in Chrome, Edge or Brave on a computer.', 'bad'),

@@ -7,7 +7,7 @@ Installs and updates LineageOS on the Xiaomi 17 Ultra (nezha) from a web page, o
 It has the pages and flashing steps of the Windows and Android versions. What is different in a browser:
 
 - adb and fastboot are part of the page.
-- The browser asks for the phone once for each mode it restarts into. Click **Connect phone** and choose it.
+- The browser asks for the phone once for each mode it restarts into. Click **Connect phone** and choose it. After that, the page connects to the phone in that mode by itself.
 - Only one program can use the phone at a time. Close other tools that use adb or fastboot.
 - Downloads are kept in the browser's own storage. Settings shows their size and clears them.
 - A backup is copied into the browser first and then saved as one ZIP.

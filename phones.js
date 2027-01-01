@@ -7,14 +7,17 @@ import { JobError } from './job.js';
 const NO_ANSWER = 'The phone is connected but does not answer. Unplug the cable and plug it in again.';
 const BUSY = 'The phone is in use by another browser tab or program. Close other tabs with this page, the flasher and other Android tools, and stop adb. Then unplug the cable and plug it in again.';
 const CONNECT = 'If the page does not find the phone after the restart, click Connect phone. The browser asks once for each mode.';
+const AUTOMATIC = 'The page connects to the phone by itself after the restart.';
+const PATIENCE = 30000;  // before Connect phone is offered for a mode that was allowed before
 const NOT_FOUND = ' Click Connect phone and choose it. If it is not in the list, unplug the cable and plug it in again. On Windows, also check its driver.';
 
 const wait = (ms) => new Promise((done) => setTimeout(done, ms));
 const same = (a, b) => !a || !b || a.toLowerCase() === b.toLowerCase();
 
 export class Phones {
-  constructor({ usb, key, log, onChange }) {
-    Object.assign(this, { usb, key, log, onChange, phone: null, opening: false, unauthorized: '', problem: '', locked: '', devices: [], looked: false });
+  // allowed: the modes of a phone that the browser was allowed to use, get(serial) and add(serial, mode).
+  constructor({ usb, key, log, onChange, allowed = { get: () => [], add() {} } }) {
+    Object.assign(this, { usb, key, log, onChange, allowed, phone: null, opening: false, unauthorized: '', problem: '', locked: '', devices: [], looked: false });
     this.listeners = new Set();
   }
 
@@ -84,6 +87,7 @@ export class Phones {
         }
       }
       const i = this.phone.info;
+      this.allowed.add(i.serial, i.mode);
       this.log(`Phone: ${i.serial}, ${MODES[i.mode]}, slot ${i.slot}, rom ${i.romVersion}, kernel ${i.kernel}, patch ${i.securityPatch}, region ${i.region}, os ${i.os || 'unknown'}, ` +
         `unlocked ${i.unlocked}, root ${i.root}, gapps ${i.gapps}${i.anti && ', anti ' + i.anti}`);
     } catch (e) {
@@ -115,12 +119,19 @@ export class Phones {
   }
 
   // Waits until the phone is connected in one of the modes. The phone that restarted was dropped before.
-  async waitFor(job, modes, { seconds, problem, resend, hint = CONNECT }) {
+  async waitFor(job, modes, { seconds, problem, resend, hint = '' }) {
     const found = () => (this.phone && modes.includes(this.phone.info.mode) ? this.phone : null);
     const start = Date.now();
     let elsewhere = 0, resent = false, late = false, stopped = false, lastScan = Date.now();
+    // Recovery and its sideload are one device for the browser.
+    const before = this.allowed.get(this.locked || this.lastSerial || ''), one = (m) => (m === 'sideload' ? 'recovery' : m);
+    const known = modes.some((m) => before.some((b) => one(b) === one(m)));
+    const usual = () => {
+      job.automatic = known && Date.now() - start < PATIENCE;
+      return [hint, job.automatic ? AUTOMATIC : CONNECT].filter(Boolean).join(' ');
+    };
     job.waiting = true;
-    job.setHint(hint);
+    job.setHint(usual());
     try {
       while (!found()) {
         job.check();
@@ -151,15 +162,18 @@ export class Phones {
         }
         if (this.problem) job.setHint(this.problem, true);
         else if (this.unauthorized) job.setHint('Allow USB debugging on the phone.');
-        else job.setHint(hint);
+        else job.setHint(usual());
         if (!late && Date.now() - start > seconds * 1000) {
           late = true;
           job.ask(problem + NOT_FOUND, ['Stop']).then(() => (stopped = true));
         }
       }
+      const { mode, slot } = this.phone.info;
+      job.log(`Connected: ${MODES[mode]}${slot ? ', slot ' + slot : ''} [${((Date.now() - start) / 1000).toFixed(3)}s]`);
       return this.phone;
     } finally {
       job.waiting = false;
+      job.automatic = false;
       job.prompt = '';
       job.choices = [];
       job.setHint('');
@@ -172,8 +186,9 @@ export class Phones {
       if (target === 'sideload' && phone.info.mode !== 'recovery') return;
       await restartPhone(phone, target, (l) => job.log(l));
     };
+    this.lastSerial = this.phone.info.serial;
     await again(this.phone);
     await this.drop();
-    return this.waitFor(job, modes, { seconds, problem, resend: again, hint: hint ? `${hint} ${CONNECT}` : CONNECT });
+    return this.waitFor(job, modes, { seconds, problem, resend: again, hint });
   }
 }
