@@ -11,6 +11,7 @@ It has the pages and flashing steps of the Windows and Android versions. What is
 - Only one program can use the phone at a time. Close other tools that use adb or fastboot.
 - Downloads are kept in the browser's own storage. Settings shows their size and clears them.
 - A backup is copied into the browser first and then saved as one ZIP.
+- Notifications for new releases come while the page is open, also in a background tab. Installed as an app, some browsers also check while it is closed.
 - Keep the page open and the cable connected while it flashes.
 
 Releases come from [nezha-flasher](https://github.com/JohnTheFarm3r/nezha-flasher/releases). Web pages cannot read release files, so [nezha-flasher-files](https://github.com/JohnTheFarm3r/nezha-flasher-files) holds a copy of each. Every download is checked with its SHA-256.

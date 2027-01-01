@@ -1,5 +1,6 @@
 // The pages. Each function returns what the page shows for the connected phone d.
 
+import { alerts, turnOff, turnOn } from './alerts.js';
 import { banner, button, card, choice, details, gap, h, header, icon, label as section, link, linkRow, listRow, numbered, pickFiles, pill, saveFile, segmented, site, sub, toggle } from './ui.js';
 import { S, app, beta, extraUsed, firstInstall, gappsFromFile, gappsName, gappsReady, gappsUsed, installMode, label, list, modemBadge, phoneReady, picked, stable } from './state.js';
 import { ADB, FASTBOOT } from './usb.js';
@@ -389,6 +390,11 @@ async function removeImported(slot, key) {
   set({ importError: {} });
 }
 
+function alertsText() {
+  if (alerts.blocked) return 'Blocked in the browser. Allow notifications for this page in its site settings.';
+  return 'A system notification, once per release, ' + (alerts.closed ? 'also while this page is closed. The browser decides how often it checks.' : 'while this page is open, also in a background tab.');
+}
+
 export function settingsPage() {
   const change = (key, value) => {
     settings[key] = value;
@@ -404,7 +410,12 @@ export function settingsPage() {
   return [
     header('Settings', 'Changes are saved as you make them.'),
     h('div', { class: 'column narrow' },
-      block('Updates', toggle('Check for releases when the page opens', 'ROM, kernel and firmware releases from GitHub', settings.checkOnStart, (v) => change('checkOnStart', v))),
+      block('Updates', toggle('Check for releases when the page opens', 'ROM, kernel and firmware releases from GitHub', settings.checkOnStart, (v) => change('checkOnStart', v)),
+        alerts.supported && [h('hr'), toggle('Notify about new releases', alertsText(), alerts.on, async (v) => {
+          await (v ? turnOn(S.releases) : turnOff());
+          app.render();
+        })],
+        alerts.on && !alerts.closed && alerts.install && [h('hr'), row('Install as an app', 'The browser can then also check while this page is closed.', button('Install', alerts.install))]),
       block('GApps', choice('MindTheGapps', 'The latest release for Android 17, downloaded and checked with its SHA-256.', !gappsFromFile(), () => change('gappsSource', 'latest'), 'Recommended'),
         choice('Other', 'A GApps ZIP from this PC. It is sideloaded instead of MindTheGapps on every install. This page keeps its own copy.', gappsFromFile(), () => change('gappsSource', 'file')),
         gappsFromFile() && zipBox('gapps', 'gappsFile', 'No file chosen. Installs with GApps cannot start without it.', '.zip', 'Choose file')),

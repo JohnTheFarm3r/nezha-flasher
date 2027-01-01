@@ -13,6 +13,7 @@ import { cleanLogs, diag } from './logs.js';
 import { Job } from './job.js';
 import { runJob } from './flows.js';
 import { jobView, leaveJobView } from './jobview.js';
+import { alerts, releasesChecked, startAlerts } from './alerts.js';
 import { startBackground } from './background.js';
 import { VERSION } from './version.js';
 
@@ -95,6 +96,7 @@ app.check = async (maxAge) => {
     S.releases = await fetchReleases(maxAge);
     S.fetchError = '';
     S.round++;
+    releasesChecked(S.releases).catch((e) => diag('Notification failed: ' + e.message));
     diag(`Releases: ${S.releases.map((r) => r.tag + (r.valid ? '' : ` (${r.error})`)).join(', ')}`);
   } catch (e) {
     S.fetchError = e.message === 'Failed to fetch' ? 'GitHub cannot be reached. Check your internet connection.' : e.message;
@@ -120,17 +122,20 @@ async function checkNotice() {
   rememberPhone(d);
   if (!S.round || !phones.looked) return;
   const now = [S.round, d.serial, d.os, d.romBuild, d.kernel].join('|');
-  if (now === noticeKey) return;
+  const ask = alerts.supported && !alerts.asked && !alerts.blocked;
+  if (now === noticeKey && !ask) return;
   noticeKey = now;
   asking = true;
   try {
     const saved = new Set();
     for (const r of S.releases) if (r.valid && (await storage.savedBytes(r)) === r.package.size) saved.add(r.tag);
     const news = noticeReleases(d, (r) => saved.has(r.tag));
-    if (!news.length) return;
-    markShown(news, S.releases);
-    diag('Update notice shown for ' + news.map((r) => r.tag).join(' '));
-    await dialogs.updateNotice(d, news);
+    if (news.length) {
+      markShown(news, S.releases);
+      diag('Update notice shown for ' + news.map((r) => r.tag).join(' '));
+      await dialogs.updateNotice(d, news);
+    }
+    if (ask) await dialogs.askAlerts();
   } finally {
     asking = false;
   }
@@ -157,6 +162,11 @@ async function loadNewVersion() {
   await Promise.all([...new Set([location.href.split(/[?#]/)[0], ...files])].map((u) => fetch(u, { cache: 'reload' }).catch(() => {})));
   location.reload();
 }
+
+// With notifications on, an open page goes on checking, also in the background.
+setInterval(() => {
+  if (alerts.on && !S.job?.running && Date.now() - lastCheck > HOUR / 2) app.check(0);
+}, 60000);
 
 // ---------- jobs ----------
 
@@ -242,6 +252,7 @@ for (const [slot, name] of [['gapps', 'gappsFile'], ['extra', 'extraZip']]) if (
 S.downloads = await storage.downloadsSize();
 S.savedBackup = await storage.savedBackup();
 cleanLogs();
+await startAlerts(render).catch((e) => diag('Notifications are not available: ' + e.message));
 checkVersion();
 if (settings.checkOnStart) await app.check(300);
 render();

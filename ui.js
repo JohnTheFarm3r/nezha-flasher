@@ -14,6 +14,7 @@ export function h(tag, props = {}, ...children) {
 }
 
 const PATHS = {
+  bell: 'M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4',
   bolt: 'M13 3 5 13.5h6L10 21l9-11.5h-6.5z', home: 'M4 11 12 4l8 7v9h-5v-6H9v6H4z', download: 'M12 4v11m-5-5 5 5 5-5M5 20h14',
   chip: 'M7 7h10v10H7zM10 3v4m4-4v4m-4 10v4m4-4v4M3 10h4m-4 4h4m10-4h4m-4 4h4', power: 'M12 3v9M6.5 7a8 8 0 1 0 11 0', save: 'M5 4h11l3 3v13H5zM8 4v5h7V4M8 20v-6h8v6',
   heart: 'M12 20 4.5 12.3a4.6 4.6 0 0 1 6.5-6.5l1 1 1-1a4.6 4.6 0 0 1 6.5 6.5z', settings: 'M4 7h9m5 0h2M4 17h2m5 0h9M15.5 4.5v5M8.5 14.5v5', phone: 'M7 3h10v18H7zM11 18h2',

@@ -9,6 +9,7 @@ import { settings } from './settings.js';
 import { clearDownloads as clear, downloadsSize, importedZip } from './storage.js';
 import { diag } from './logs.js';
 import { bytes } from './format.js';
+import { turnOff, turnOn } from './alerts.js';
 import { VERSION } from './version.js';
 import * as flows from './flows.js';
 import { changelog as notes, chosenImages, openInstall } from './pages.js';
@@ -133,6 +134,13 @@ export async function updateNotice(d, news) {
     body: table(news.map((r) => [r.beta ? (r.kind === 'rom' ? 'Beta ROM' : 'Beta kernel') : r.kind === 'rom' ? 'ROM' : 'Kernel', label(r)])), cancel: 'Later', ok: 'Go to Install',
   });
   if (yes) openInstall(news[0]);
+}
+
+export async function askAlerts() {
+  const yes = await dialog({ glyph: 'bell', title: 'Get notified of new releases?', text: 'ROMs, kernels and firmware', cancel: 'Not now', ok: 'Turn on',
+    body: sub('Your system shows a notification once for each new release. The browser asks for permission next. You can change this in Settings.') });
+  await (yes ? turnOn(S.releases) : turnOff());
+  app.render();
 }
 
 export const flasherUpdate = async (version) => !!(await dialog({ glyph: 'download', title: 'Flasher update available', text: `Version ${version}, you have ${VERSION}`, escape: false, ok: 'Load new version',

@@ -73,7 +73,7 @@ export async function fetchReleases(maxAge = 0) {
     if (!r.ok) throw new Error(limitMessage(r) || `GitHub answered with HTTP ${r.status}`);
     list = (await r.json()).filter((x) => !x.draft && kindOf(x.tag_name))
       .map((x) => ({ tag: x.tag_name, name: x.name || '', body: x.body || '', publishedAt: x.published_at, prerelease: x.prerelease }));
-    localStorage.setItem('releases', JSON.stringify({ time: Date.now(), list }));
+    globalThis.localStorage?.setItem('releases', JSON.stringify({ time: Date.now(), list }));
   }
   const all = await Promise.all(list.map(async (x) => {
     const kind = kindOf(x.tag), beta = x.prerelease || x.tag.endsWith('-beta');
