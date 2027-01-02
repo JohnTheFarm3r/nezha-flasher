@@ -1,0 +1,30 @@
+# Tells nezha-flasher-files that a release changed, so it copies or removes the files for the browser version.
+name: Update the browser version's files
+
+on:
+  release:
+    types: [published, unpublished, edited, deleted]
+  delete:
+  workflow_dispatch:
+
+permissions: {}
+
+jobs:
+  start:
+    if: github.event_name != 'delete' || github.event.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          FILES_KEY: ${{ secrets.FILES_KEY }}
+        run: |
+          set -euo pipefail
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%s\n' "$FILES_KEY" > ~/.ssh/files
+          curl -fsSL --retry 5 https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > ~/.ssh/known_hosts
+          export GIT_SSH_COMMAND='ssh -i ~/.ssh/files -o IdentitiesOnly=yes'
+          # The list of releases can be a moment behind.
+          sleep 15
+          git clone -q --depth 1 --branch main git@github.com:JohnTheFarm3r/nezha-flasher-files.git files
+          git -C files push -q origin "HEAD:refs/heads/wake-$GITHUB_RUN_ID"
