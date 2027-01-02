@@ -22,7 +22,7 @@ jobs:
           umask 077
           mkdir -p ~/.ssh
           printf '%s\n' "$FILES_KEY" > ~/.ssh/files
-          curl -fsSL --retry 5 https://api.github.com/meta | jq -r '.ssh_keys[] | "github.com " + .' > ~/.ssh/known_hosts
+          echo 'github.com ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl' > ~/.ssh/known_hosts
           export GIT_SSH_COMMAND='ssh -i ~/.ssh/files -o IdentitiesOnly=yes'
           # The list of releases can be a moment behind.
           sleep 15
